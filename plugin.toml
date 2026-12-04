@@ -1,30 +1,32 @@
-id = "jackhb1999.git-sentinel"
-name = "Git Sentinel"
-version = "0.1.0"
-description = "A custom Git side bar: working-tree and staged files with diffs, plus stage, unstage, discard and commit."
+id = "jackhb1999.merge"
+name = "Merge"
+version = "0.2.0"
+description = "A precise Git commit side bar: inline diffs, line/hunk staging, branch switching, pull/push and an exact git command log."
 authors = ["jackhb1999"]
 license = "MIT"
-change-notes = "0.1.0 — first release: commit side bar with working directory / staged files, diffs and actions."
+change-notes = "0.2.0 — Merge UI: inline hunk expansion, line-by-line staging, syntax highlighting, branch switcher, pull/push, Chinese and English."
 categories = ["vcs"]
+icon = "icon.svg"
 engines.openidea = "^1.20"
 wasm = "dist/plugin.wasm"
-activation = ["on-view:git-sentinel", "on-event:vcs-changed", "on-command:*"]
+activation = ["on-view:merge", "on-event:vcs-changed", "on-command:*"]
 
 [capabilities]
 required = ["project.read", "vcs.read", "events", "process:git"]
+optional = ["clipboard"]
 
 [[contributes.views]]
-id = "git-sentinel"
-title = "Git Sentinel"
-icon = "vcs"
+id = "merge"
+title = "Merge"
+icon = "icon.svg"
 location = "right"
 
 [[contributes.commands]]
 id = "refresh"
-title = "Git Sentinel: Refresh"
-category = "Git Sentinel"
+title = "Merge: Refresh"
+category = "Merge"
 
 [[contributes.commands]]
 id = "open"
-title = "Git Sentinel: Open Side Bar"
-category = "Git Sentinel"
+title = "Merge: Open"
+category = "Merge"

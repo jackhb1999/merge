@@ -82,8 +82,15 @@ pub fn parse_status_porcelain_z(data: &str) -> Vec<Entry> {
         let worktree = bytes[1] as char;
         let path = record[3..].to_owned();
         let renamed = matches!(index, 'R' | 'C') || matches!(worktree, 'R' | 'C');
-        let old_path = renamed.then(|| fields.next().unwrap_or("").to_owned()).filter(|p| !p.is_empty());
-        entries.push(Entry { path, old_path, index, worktree });
+        let old_path = renamed
+            .then(|| fields.next().unwrap_or("").to_owned())
+            .filter(|p| !p.is_empty());
+        entries.push(Entry {
+            path,
+            old_path,
+            index,
+            worktree,
+        });
     }
 
     entries
@@ -211,7 +218,13 @@ pub fn parse_patch(diff: &str) -> Patch {
             }
             DiffKind::Meta => {}
         }
-        builder.lines.push(DiffLine { kind, old_no, new_no, mark, content });
+        builder.lines.push(DiffLine {
+            kind,
+            old_no,
+            new_no,
+            mark,
+            content,
+        });
     }
 
     if let Some(builder) = current.take() {
@@ -281,7 +294,10 @@ pub fn build_partial_patch(patch: &Patch, hunk_index: usize, selected: &[usize])
     if !staged_any {
         return None;
     }
-    let header = format!("@@ -{},{} +{},{} @@", hunk.old_start, old_count, hunk.new_start, new_count);
+    let header = format!(
+        "@@ -{},{} +{},{} @@",
+        hunk.old_start, old_count, hunk.new_start, new_count
+    );
     let mut out = String::new();
     for line in &patch.meta {
         out.push_str(line);
@@ -305,7 +321,10 @@ fn describe_command(args: &[&str]) -> String {
     let mut out = String::from("git");
     for arg in args {
         out.push(' ');
-        if arg.chars().any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'') {
+        if arg
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'')
+        {
             out.push('"');
             for ch in arg.chars() {
                 if ch == '"' {
@@ -329,7 +348,10 @@ pub struct Git<'a> {
 
 impl<'a> Git<'a> {
     pub fn new(project: &'a Project) -> Self {
-        Self { project, commands: Vec::new() }
+        Self {
+            project,
+            commands: Vec::new(),
+        }
     }
 
     pub fn run(&mut self, args: &[&str]) -> Result<String, Error> {
@@ -359,15 +381,39 @@ impl<'a> Git<'a> {
     pub fn branch(&mut self) -> Result<String, Error> {
         let out = self.run(&["rev-parse", "--abbrev-ref", "HEAD"])?;
         let name = out.trim();
-        Ok(if name.is_empty() || name == "HEAD" { "(detached)".to_owned() } else { name.to_owned() })
+        Ok(if name.is_empty() || name == "HEAD" {
+            "(detached)".to_owned()
+        } else {
+            name.to_owned()
+        })
     }
 
     pub fn branches(&mut self) -> Result<Vec<String>, Error> {
         let out = self.run(&["for-each-ref", "--format=%(refname:short)", "refs/heads/"])?;
-        Ok(out.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect())
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
     }
 
-    pub fn diff(&mut self, path: &str, section: Section, ignore_whitespace: bool) -> Result<String, Error> {
+    /// The `Name <email>` shown under the commit message.
+    pub fn author(&mut self) -> Result<String, Error> {
+        let out = self.run(&["var", "GIT_AUTHOR_IDENT"])?;
+        let line = out.lines().next().unwrap_or("").trim();
+        Ok(match line.find('>') {
+            Some(index) => line[..=index].to_owned(),
+            None => line.to_owned(),
+        })
+    }
+
+    pub fn diff(
+        &mut self,
+        path: &str,
+        section: Section,
+        ignore_whitespace: bool,
+    ) -> Result<String, Error> {
         let mut args = vec!["diff"];
         if section == Section::Staged {
             args.push("--cached");
@@ -399,8 +445,16 @@ impl<'a> Git<'a> {
 
     /// Discard unstaged changes; untracked files are removed with `git clean`.
     pub fn discard(&mut self, entries: &[Entry]) -> Result<(), Error> {
-        let tracked: Vec<String> = entries.iter().filter(|e| !e.untracked()).map(|e| e.path.clone()).collect();
-        let untracked: Vec<String> = entries.iter().filter(|e| e.untracked()).map(|e| e.path.clone()).collect();
+        let tracked: Vec<String> = entries
+            .iter()
+            .filter(|e| !e.untracked())
+            .map(|e| e.path.clone())
+            .collect();
+        let untracked: Vec<String> = entries
+            .iter()
+            .filter(|e| e.untracked())
+            .map(|e| e.path.clone())
+            .collect();
 
         if !tracked.is_empty() {
             let mut args = vec!["restore", "--"];
@@ -496,10 +550,46 @@ mod tests {
         let hunk = &patch.hunks[0];
         assert_eq!((hunk.old_start, hunk.new_start), (4, 4));
         assert_eq!(hunk.lines.len(), 5);
-        assert_eq!(hunk.lines[0], DiffLine { kind: DiffKind::Context, old_no: Some(4), new_no: Some(4), mark: ' ', content: "old".into() });
-        assert_eq!(hunk.lines[1], DiffLine { kind: DiffKind::Remove, old_no: Some(5), new_no: None, mark: '-', content: "gone".into() });
-        assert_eq!(hunk.lines[2], DiffLine { kind: DiffKind::Add, old_no: None, new_no: Some(5), mark: '+', content: "added".into() });
-        assert_eq!(hunk.lines[4], DiffLine { kind: DiffKind::Context, old_no: Some(6), new_no: Some(7), mark: ' ', content: "end".into() });
+        assert_eq!(
+            hunk.lines[0],
+            DiffLine {
+                kind: DiffKind::Context,
+                old_no: Some(4),
+                new_no: Some(4),
+                mark: ' ',
+                content: "old".into()
+            }
+        );
+        assert_eq!(
+            hunk.lines[1],
+            DiffLine {
+                kind: DiffKind::Remove,
+                old_no: Some(5),
+                new_no: None,
+                mark: '-',
+                content: "gone".into()
+            }
+        );
+        assert_eq!(
+            hunk.lines[2],
+            DiffLine {
+                kind: DiffKind::Add,
+                old_no: None,
+                new_no: Some(5),
+                mark: '+',
+                content: "added".into()
+            }
+        );
+        assert_eq!(
+            hunk.lines[4],
+            DiffLine {
+                kind: DiffKind::Context,
+                old_no: Some(6),
+                new_no: Some(7),
+                mark: ' ',
+                content: "end".into()
+            }
+        );
     }
 
     #[test]
@@ -516,8 +606,11 @@ mod tests {
     fn partial_patch_keeps_unselected_removals_as_context() {
         let patch = parse_patch(PATCH);
         let built = build_partial_patch(&patch, 0, &[2]).unwrap();
-        assert!(built.contains("@@ -4,3 +4,3 @@"));
-        assert!(built.contains(" gone"), "unselected removal becomes context");
+        assert!(built.contains("@@ -4,3 +4,4 @@"));
+        assert!(
+            built.contains(" gone"),
+            "unselected removal becomes context"
+        );
         assert!(built.contains("+added"));
         assert!(!built.contains("-gone"));
         assert!(!built.contains("+also"));
@@ -526,12 +619,17 @@ mod tests {
     #[test]
     fn empty_selection_of_only_context_has_no_patch() {
         let mut patch = parse_patch(PATCH);
-        patch.hunks[0].lines.retain(|line| line.kind == DiffKind::Context);
+        patch.hunks[0]
+            .lines
+            .retain(|line| line.kind == DiffKind::Context);
         assert_eq!(build_partial_patch(&patch, 0, &[]), None);
     }
 
     #[test]
     fn command_description_quotes_paths_with_spaces() {
-        assert_eq!(describe_command(&["add", "--", "my file.rs"]), "git add -- \"my file.rs\"");
+        assert_eq!(
+            describe_command(&["add", "--", "my file.rs"]),
+            "git add -- \"my file.rs\""
+        );
     }
 }

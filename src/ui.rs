@@ -1,4 +1,8 @@
 //! The Merge commit side bar, rendered into a sandboxed HTML view body.
+//!
+//! Purely visual state (branch menu, group collapse, line selection, context
+//! folding, word wrap) is handled by the page itself. Inline diffs arrive over
+//! `openidea.onMessage`, so opening a file never reloads the frame.
 
 use crate::git::{DiffKind, DiffLine, Entry, Hunk, Patch, Section};
 use crate::highlight::{escape_html as esc, highlight};
@@ -11,11 +15,17 @@ pub struct FileDiff<'a> {
     pub patch: &'a Patch,
 }
 
+/// Options needed to render a single file's diff, also used for incremental
+/// updates sent with `host::post_view_message`.
+pub struct DiffOptions<'a> {
+    pub strings: &'a Strings,
+    pub word_wrap: bool,
+}
+
 pub struct RenderInput<'a> {
     pub strings: &'a Strings,
     pub branch: &'a str,
     pub branches: &'a [String],
-    pub branches_open: bool,
     pub author: &'a str,
     pub entries: &'a [Entry],
     pub message: &'a str,
@@ -34,6 +44,7 @@ pub struct RenderInput<'a> {
 
 const HEAD: &str = r#"<!doctype html><html><head><meta charset="utf-8"><style>
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;font-family:var(--openidea-font-ui,system-ui,sans-serif);font-size:var(--openidea-font-size,13px);color:var(--openidea-fg,#333);background:transparent}
 button{font:inherit;color:var(--openidea-fg,#333);background:var(--openidea-bg-elevated,transparent);border:1px solid var(--openidea-border,#bbb);border-radius:4px;padding:3px 9px;cursor:pointer;white-space:nowrap}
 button:hover:not(:disabled){background:var(--openidea-bg-hover,rgba(128,128,128,.15))}
@@ -123,16 +134,29 @@ const SCRIPT: &str = r#"<script>
       if(ctxTarget){ ctxTarget.closest('.hunk').querySelectorAll('.dl').forEach(function(el){ el.classList.add('selected'); }); }
       return;
     }
+    if(id==='word-wrap'){
+      document.querySelectorAll('.diff').forEach(function(el){ el.classList.toggle('wrap'); });
+      send({t:'act',id:'word-wrap',msg:msg?msg.value:''});
+      return;
+    }
     var d={t:'act',id:id,msg:msg?msg.value:''};
     if(ctxTarget){
       var info=fileInfo(ctxTarget); d.path=info.path; d.sec=info.sec;
       d.line=Number(ctxTarget.getAttribute('data-line-no')||0);
       d.text=ctxTarget.querySelector('.tx')?ctxTarget.querySelector('.tx').textContent:'';
     }
-    if(id==='word-wrap'){ document.querySelectorAll('.diff').forEach(function(el){ el.classList.toggle('wrap'); }); }
     send(d);
   }
   document.addEventListener('click',function(e){
+    var br=e.target.closest('[data-branches]');
+    if(br){ var bm=document.getElementById('branch-menu'); if(bm){ bm.hidden=!bm.hidden; } return; }
+    var tg=e.target.closest('[data-toggle-group]');
+    if(tg){
+      var body=tg.closest('.grp').querySelector('.grp-body');
+      if(body){ body.hidden=!body.hidden; tg.textContent=body.hidden?'▸':'▾'; }
+      send({t:'act',id:'toggle',sec:tg.getAttribute('data-toggle-group'),msg:msg?msg.value:''});
+      return;
+    }
     var mi=e.target.closest('[data-menu]');
     if(mi){ handleMenu(mi.getAttribute('data-menu')); hideMenu(); return; }
     var b=e.target.closest('[data-act]');
@@ -179,10 +203,32 @@ const SCRIPT: &str = r#"<script>
     else if(e.key.toLowerCase()==='c'){ if(ctxTarget){ handleMenu('copy'); e.preventDefault(); } }
   });
   if(msg){ msg.addEventListener('input',function(){ send({t:'msg',v:this.value}); }); }
+  if(window.openidea && typeof openidea.onMessage==='function'){
+    openidea.onMessage(function(text){
+      var d; try{ d=JSON.parse(text); }catch(err){ return; }
+      if(d.t!=='inline') return;
+      var f=null, files=document.querySelectorAll('.file');
+      for(var i=0;i<files.length;i++){
+        if(files[i].getAttribute('data-file-sec')===d.sec && files[i].getAttribute('data-file-path')===d.path){ f=files[i]; break; }
+      }
+      if(!f) return;
+      var box=f.querySelector('.inline'); if(!box) return;
+      box.innerHTML=d.open?d.html:'';
+      box.hidden=!d.open;
+      var tri=f.querySelector('[data-act="expand"]'); if(tri){ tri.textContent=d.open?'▾':'▸'; }
+      var row=f.querySelector('.row'); if(row){ row.classList.toggle('expanded',!!d.open); }
+    });
+  }
 })();
 </script></body></html>"#;
 
-fn render_line(out: &mut String, hunk_index: usize, line_index: usize, line: &DiffLine, path: &str) {
+fn render_line(
+    out: &mut String,
+    hunk_index: usize,
+    line_index: usize,
+    line: &DiffLine,
+    path: &str,
+) {
     let class = match line.kind {
         DiffKind::Add => "add",
         DiffKind::Remove => "remove",
@@ -200,19 +246,24 @@ fn render_line(out: &mut String, hunk_index: usize, line_index: usize, line: &Di
     ));
 }
 
-fn render_hunk(input: &RenderInput<'_>, file: &FileDiff<'_>, hunk_index: usize, hunk: &Hunk) -> String {
-    let s = input.strings;
+fn render_hunk(
+    options: &DiffOptions<'_>,
+    file: &FileDiff<'_>,
+    hunk_index: usize,
+    hunk: &Hunk,
+) -> String {
+    let s = options.strings;
     let key = file.section.key();
     let path = esc(file.path);
     let mut out = String::from(r#"<div class="hunk">"#);
 
+    // Only the two line numbers: no `diff --git` / `@@` headers are shown.
     out.push_str(r#"<div class="hunkbar">"#);
     out.push_str(&format!(
-        r#"<button class="disclose" data-act="copy-hunk" title="{copy}">⧉</button><span class="hn">{old} {new} {header}</span><span class="spacer"></span>"#,
+        r#"<button class="disclose" data-act="copy-hunk" title="{copy}">⧉</button><span class="hn">{old} {new}</span><span class="spacer"></span>"#,
         copy = esc(s.copy),
         old = hunk.old_start,
-        new = hunk.new_start,
-        header = esc(&hunk.header)
+        new = hunk.new_start
     ));
     let common = format!(r#"data-sec="{key}" data-path="{path}" data-hunk="{hunk_index}""#);
     if file.section == Section::Working {
@@ -236,9 +287,15 @@ fn render_hunk(input: &RenderInput<'_>, file: &FileDiff<'_>, hunk_index: usize, 
     }
     out.push_str("</div>");
 
-    out.push_str(&format!(r#"<div class="diff{wrap}">"#, wrap = if input.word_wrap { " wrap" } else { "" }));
+    out.push_str(&format!(
+        r#"<div class="diff{wrap}">"#,
+        wrap = if options.word_wrap { " wrap" } else { "" }
+    ));
     if hunk.lines.is_empty() {
-        out.push_str(&format!(r#"<div class="empty">{}</div>"#, esc(s.no_changes)));
+        out.push_str(&format!(
+            r#"<div class="empty">{}</div>"#,
+            esc(s.no_changes)
+        ));
     }
     // Collapse runs of unchanged lines by default.
     let mut index = 0;
@@ -273,13 +330,17 @@ fn render_hunk(input: &RenderInput<'_>, file: &FileDiff<'_>, hunk_index: usize, 
     out
 }
 
-fn render_file_diff(input: &RenderInput<'_>, file: &FileDiff<'_>) -> String {
+/// Render just the inline diff of one file, for incremental frame updates.
+pub fn render_inline_diff(options: &DiffOptions<'_>, file: &FileDiff<'_>) -> String {
     if file.patch.hunks.is_empty() {
-        return format!(r#"<div class="hunk"><div class="empty">{}</div></div>"#, esc(input.strings.no_changes));
+        return format!(
+            r#"<div class="hunk"><div class="empty">{}</div></div>"#,
+            esc(options.strings.no_changes)
+        );
     }
     let mut out = String::new();
     for (index, hunk) in file.patch.hunks.iter().enumerate() {
-        out.push_str(&render_hunk(input, file, index, hunk));
+        out.push_str(&render_hunk(options, file, index, hunk));
     }
     out
 }
@@ -289,7 +350,11 @@ fn render_tabs(input: &RenderInput<'_>) -> String {
     let mut out = String::from(r#"<div class="tabs">"#);
     out.push_str(&format!(
         r#"<div class="tab{active}" data-tab="summary">{summary}</div>"#,
-        active = if input.active_tab == "summary" { " active" } else { "" },
+        active = if input.active_tab == "summary" {
+            " active"
+        } else {
+            ""
+        },
         summary = esc(s.summary)
     ));
     for entry in input.entries {
@@ -344,6 +409,10 @@ fn render_summary(input: &RenderInput<'_>) -> String {
 
 fn render_group(input: &RenderInput<'_>, section: Section) -> String {
     let s = input.strings;
+    let options = DiffOptions {
+        strings: s,
+        word_wrap: input.word_wrap,
+    };
     let items: Vec<&Entry> = input
         .entries
         .iter()
@@ -357,76 +426,96 @@ fn render_group(input: &RenderInput<'_>, section: Section) -> String {
         Section::Staged => input.staged_open,
     };
     let key = section.key();
-    let title = if section == Section::Working { s.working_directory } else { s.staged_files };
+    let title = if section == Section::Working {
+        s.working_directory
+    } else {
+        s.staged_files
+    };
 
     let mut out = String::from(r#"<section class="grp"><div class="grp-head">"#);
     out.push_str(&format!(
-        r#"<button class="disclose" data-act="toggle" data-sec="{key}">{arrow}</button><span class="grp-title">{title}</span><span class="count">{count}</span><span class="spacer"></span>"#,
+        r#"<button class="disclose" data-toggle-group="{key}">{arrow}</button><span class="grp-title">{title}</span><span class="count">{count}</span><span class="spacer"></span>"#,
         arrow = if open { "▾" } else { "▸" },
         title = esc(title),
         count = items.len()
     ));
     match section {
         Section::Working => {
-            out.push_str(&format!(r#"<button data-act="discard-all">{}</button>"#, esc(s.discard_all)));
-            out.push_str(&format!(r#"<button data-act="stage-all">{}</button>"#, esc(s.stage_all)));
+            out.push_str(&format!(
+                r#"<button data-act="discard-all">{}</button>"#,
+                esc(s.discard_all)
+            ));
+            out.push_str(&format!(
+                r#"<button data-act="stage-all">{}</button>"#,
+                esc(s.stage_all)
+            ));
         }
         Section::Staged => {
-            out.push_str(&format!(r#"<button data-act="unstage-all">{}</button>"#, esc(s.unstage_all)));
+            out.push_str(&format!(
+                r#"<button data-act="unstage-all">{}</button>"#,
+                esc(s.unstage_all)
+            ));
         }
     }
     out.push_str("</div>");
+    out.push_str(&format!(
+        r#"<div class="grp-body"{hidden}>"#,
+        hidden = if open { "" } else { " hidden" }
+    ));
 
-    if open {
-        for entry in &items {
-            let path = esc(&entry.path);
-            let expanded = input.expanded.iter().any(|(sec, p)| *sec == section && p == &entry.path);
-            out.push_str(&format!(
-                r#"<div class="file" data-file-sec="{key}" data-file-path="{path}"><div class="row{active}">"#,
-                active = if expanded { " expanded" } else { "" }
-            ));
-            out.push_str(&format!(
-                r#"<button class="disclose" data-act="expand" data-sec="{key}" data-path="{path}" title="{title}">{arrow}</button>"#,
-                arrow = if expanded { "▾" } else { "▸" },
-                title = esc(s.no_changes)
-            ));
-            out.push_str(&format!(
-                r#"<span class="badge{badge}">{mark}</span><span class="path" data-select="1" data-sec="{key}" data-path="{path}" title="{path}">{path}</span>"#,
-                badge = if section == Section::Staged { " badge-s" } else { "" },
-                mark = section.badge()
-            ));
-            if let Some(old) = &entry.old_path {
-                out.push_str(&format!(r#"<span class="old">{} →</span>"#, esc(old)));
-            }
-            match section {
-                Section::Working => {
-                    out.push_str(&format!(
-                        r#"<button data-act="discard" data-path="{path}">{}</button>"#,
-                        esc(s.discard)
-                    ));
-                    out.push_str(&format!(
-                        r#"<button data-act="stage" data-path="{path}">{}</button>"#,
-                        esc(s.stage)
-                    ));
-                }
-                Section::Staged => {
-                    out.push_str(&format!(
-                        r#"<button data-act="unstage" data-path="{path}">{}</button>"#,
-                        esc(s.unstage)
-                    ));
-                }
-            }
-            out.push_str("</div>");
-            if expanded {
-                let diff = input.file_diffs.iter().find(|d| d.section == section && d.path == entry.path);
-                if let Some(diff) = diff {
-                    out.push_str(&render_file_diff(input, diff));
-                }
-            }
-            out.push_str("</div>");
+    for entry in &items {
+        let path = esc(&entry.path);
+        let expanded = input
+            .expanded
+            .iter()
+            .any(|(sec, p)| *sec == section && p == &entry.path);
+        out.push_str(&format!(
+            r#"<div class="file" data-file-sec="{key}" data-file-path="{path}"><div class="row{active}">"#,
+            active = if expanded { " expanded" } else { "" }
+        ));
+        out.push_str(&format!(
+            r#"<button class="disclose" data-act="expand" data-sec="{key}" data-path="{path}">{arrow}</button>"#,
+            arrow = if expanded { "▾" } else { "▸" }
+        ));
+        out.push_str(&format!(
+            r#"<span class="badge{badge}">{mark}</span><span class="path" data-select="1" data-sec="{key}" data-path="{path}" title="{path}">{path}</span>"#,
+            badge = if section == Section::Staged { " badge-s" } else { "" },
+            mark = section.badge()
+        ));
+        if let Some(old) = &entry.old_path {
+            out.push_str(&format!(r#"<span class="old">{} →</span>"#, esc(old)));
         }
+        match section {
+            Section::Working => {
+                out.push_str(&format!(
+                    r#"<button data-act="discard" data-path="{path}">{}</button>"#,
+                    esc(s.discard)
+                ));
+                out.push_str(&format!(
+                    r#"<button data-act="stage" data-path="{path}">{}</button>"#,
+                    esc(s.stage)
+                ));
+            }
+            Section::Staged => {
+                out.push_str(&format!(
+                    r#"<button data-act="unstage" data-path="{path}">{}</button>"#,
+                    esc(s.unstage)
+                ));
+            }
+        }
+        out.push_str("</div>");
+        let inline = input
+            .file_diffs
+            .iter()
+            .find(|d| d.section == section && d.path == entry.path)
+            .map(|d| render_inline_diff(&options, d))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            r#"<div class="inline"{hidden}>{inline}</div></div>"#,
+            hidden = if expanded { "" } else { " hidden" }
+        ));
     }
-    out.push_str("</section>");
+    out.push_str("</div></section>");
     out
 }
 
@@ -465,23 +554,20 @@ pub fn render(input: &RenderInput<'_>) -> String {
     // Header: branch switcher on the left, pull and push on the right.
     out.push_str(r#"<div class="hdr"><div class="branch-box">"#);
     out.push_str(&format!(
-        r#"<button class="branch" data-act="branches" title="{title}">⑂ {} ▾</button>"#,
+        r#"<button class="branch" data-branches title="{title}">⑂ {} ▾</button>"#,
         esc(input.branch),
         title = esc(s.branches)
     ));
-    if input.branches_open {
-        out.push_str(r#"<div class="branch-menu">"#);
-        for branch in input.branches {
-            out.push_str(&format!(
-                r#"<button class="{class}" data-act="switch-branch" data-value="{value}">{}</button>"#,
-                esc(branch),
-                class = if branch == input.branch { "cur" } else { "" },
-                value = esc(branch)
-            ));
-        }
-        out.push_str("</div>");
+    out.push_str(r#"<div id="branch-menu" class="branch-menu" hidden>"#);
+    for branch in input.branches {
+        out.push_str(&format!(
+            r#"<button class="{class}" data-act="switch-branch" data-value="{value}">{}</button>"#,
+            esc(branch),
+            class = if branch == input.branch { "cur" } else { "" },
+            value = esc(branch)
+        ));
     }
-    out.push_str("</div><span class=\"spacer\"></span>");
+    out.push_str("</div></div><span class=\"spacer\"></span>");
     out.push_str(&format!(
         r#"<div class="bgroup"><button data-act="pull">↓ {}</button></div>"#,
         esc(s.pull)
@@ -495,7 +581,12 @@ pub fn render(input: &RenderInput<'_>) -> String {
     out.push_str(&render_tabs(input));
 
     out.push_str(r#"<div class="composer"><div class="composer-head">"#);
-    out.push_str(&format!("<span>{}</span><span>{}</span>", esc(s.commit_message), esc(input.author)));
+    out.push_str(&format!(
+        "<span>{}</span><span title=\"{}\">{}</span>",
+        esc(s.commit_message),
+        esc(s.author),
+        esc(input.author)
+    ));
     out.push_str("</div>");
     out.push_str(&format!(
         r#"<textarea id="msg" spellcheck="false" placeholder="{}" aria-label="{}">{}</textarea>"#,
@@ -551,12 +642,17 @@ mod tests {
     use crate::git::parse_patch;
     use crate::i18n::strings;
 
-    fn input<'a>(strings: &'a Strings, entries: &'a [Entry], diffs: &'a [FileDiff<'a>]) -> RenderInput<'a> {
+    fn input<'a>(
+        strings: &'a Strings,
+        entries: &'a [Entry],
+        diffs: &'a [FileDiff<'a>],
+        branches: &'a [String],
+        commands: &'a [String],
+    ) -> RenderInput<'a> {
         RenderInput {
             strings,
             branch: "master",
-            branches: &["main", "master"],
-            branches_open: false,
+            branches,
             author: "fanjx <f@example.com>",
             entries,
             message: "Add index",
@@ -568,7 +664,7 @@ mod tests {
             hide_whitespace: false,
             word_wrap: false,
             included_paths: &[],
-            commands: &["git status --porcelain=v1 -z --untracked-files=all"],
+            commands,
             error: None,
             info: None,
         }
@@ -578,12 +674,26 @@ mod tests {
     fn renders_branch_controls_badges_and_command_log() {
         let s = strings("en");
         let entries = vec![
-            Entry { path: "README.md".into(), old_path: None, index: ' ', worktree: 'M' },
-            Entry { path: "lib.rs".into(), old_path: None, index: 'M', worktree: ' ' },
+            Entry {
+                path: "README.md".into(),
+                old_path: None,
+                index: ' ',
+                worktree: 'M',
+            },
+            Entry {
+                path: "lib.rs".into(),
+                old_path: None,
+                index: 'M',
+                worktree: ' ',
+            },
         ];
         let diffs: Vec<FileDiff<'_>> = vec![];
-        let html = render(&input(s, &entries, &diffs));
-        assert!(html.contains("data-act=\"branches\""));
+        let branches = vec!["main".to_owned(), "master".to_owned()];
+        let commands = vec!["git status --porcelain=v1 -z --untracked-files=all".to_owned()];
+        let html = render(&input(s, &entries, &diffs, &branches, &commands));
+        assert!(html.contains("⑂ master"));
+        assert!(html.contains("data-branches"));
+        assert!(html.contains("id=\"branch-menu\" class=\"branch-menu\" hidden"));
         assert!(html.contains("data-act=\"pull\""));
         assert!(html.contains("data-act=\"push\""));
         assert!(html.contains(">M<"));
@@ -592,6 +702,10 @@ mod tests {
         assert!(html.contains("git status --porcelain=v1"));
         assert!(html.contains("data-act=\"expand\""));
         assert!(html.contains("data-menu=\"hide-whitespace\""));
+        assert!(
+            !html.contains("diff --git"),
+            "no diff --git header in the view"
+        );
     }
 
     #[test]
@@ -610,11 +724,22 @@ mod tests {
             "-old\n",
             "+new\n",
         ));
-        let entries = vec![Entry { path: "a.rs".into(), old_path: None, index: ' ', worktree: 'M' }];
-        let patches = [("a.rs", patch)];
+        let entries = vec![Entry {
+            path: "a.rs".into(),
+            old_path: None,
+            index: ' ',
+            worktree: 'M',
+        }];
+        let patches = [patch];
         let expanded = [(Section::Working, "a.rs".to_owned())];
-        let diffs = [FileDiff { section: Section::Working, path: "a.rs", patch: &patches[0].1 }];
-        let mut data = input(s, &entries, &diffs);
+        let diffs = [FileDiff {
+            section: Section::Working,
+            path: "a.rs",
+            patch: &patches[0],
+        }];
+        let branches: Vec<String> = vec![];
+        let commands: Vec<String> = vec![];
+        let mut data = input(s, &entries, &diffs, &branches, &commands);
         data.expanded = &expanded;
         let html = render(&data);
         assert!(html.contains("data-act=\"stage-hunk\""));
@@ -624,5 +749,6 @@ mod tests {
         assert!(html.contains("行未更改"));
         assert!(html.contains("暂存此块"));
         assert!(html.contains("class=\"dl add\""));
+        assert!(!html.contains("@@ -1,7"), "hunk header is not displayed");
     }
 }

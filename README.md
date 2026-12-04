@@ -34,66 +34,61 @@ When you're using Sublime Merge, you're using Git. View the exact Git commands y
 # 代码规范：
 https://google.github.io/styleguide/rustguide.html
 
+# 实现说明
 
+## 对照需求
 
+| 需求 | 实现 |
+| --- | --- |
+| 独立侧边栏 | `plugin.toml` 声明 `[[contributes.views]] id = "merge"`，`on-view:merge` 激活，`Views::render` 返回主题化 `Body::Html` |
+| 1. 三角向下展开、不跳 tab | 每行左侧 `data-act="expand"` 只切换 `State::expanded`，diff 通过 `post_view_message` 增量插入当前行下方；`active_tab` 不变。点击文件名才切到对应 tab |
+| 2. 工作区 M / 暂存区 S | `Section::badge()` 给行和 tab 统一前缀 `M` / `S`，暂存后同一文件在暂存区显示 `S` |
+| 3. commit 后清空输入框 | `commit` 成功后 `State::message.clear()` 并刷新 |
+| 4. ⑂ 切换分支、pull / push | `⑂ <branch> ▾` 展开本地分支列表（`git for-each-ref`），选择后 `git switch`；右侧两组按钮执行 `git pull` / `git push` |
+| 5. 不显示 `diff --git` | diff 只渲染 hunk 内容，不显示 `diff --git` / `index` / `---` / `+++` / `@@` 头；hunk 条只有两个行号；命令日志过滤 `git diff` |
+| 6. 优化界面闪烁 | 分支菜单、分组折叠、行选中、上下文折叠、自动换行全部在页面内处理，不刷新 frame；内联 diff 用 `post_view_message` 增量下发；输入提交信息不触发刷新；仅 git 状态真正变化时才 `refresh_view` |
+| 7. 更贴切的侧边栏标识 | `icon.svg`：两条分支汇合为一个提交的图形，插件与视图均使用它 |
+| Precise and Flexible | 每个 hunk 提供 Stage Hunk / Discard Hunk / Unstage Hunk；选中一行或多行后 Stage Selected Lines 用 `git apply --cached` 拆分暂存（`build_partial_patch` 与 `git add -p` 同样的变换） |
+| Sublime Highlighting | `highlight.rs` 基于扩展名的轻量词法着色（关键字、字符串、注释、数字、函数、类型），覆盖常见语言；非完整 Sublime 语法引擎 |
+| Real Git | 所有操作走 `git` 进程，视图底部显示最近执行的精确命令文本 |
+| 默认折叠未更改内容 | 连续超过 3 行的上下文折叠为「⋯ N unchanged lines」，点击展开 |
+| 支持中英文 | `host::locale()` 选择 `i18n::strings`；清单标题由 `locales/zh-CN.json` 翻译 |
+| 右键菜单 | Open in Editor / Copy / Select All / Hide Whitespace Changes / Word Wrap，含 Ctrl+Enter、Ctrl+C、Ctrl+A |
 
+## 代码结构
 
+| 文件 | 职责 |
+| --- | --- |
+| `src/lib.rs` | `Plugin` / `Views` 实现、视图状态、动作分发、增量消息 |
+| `src/git.rs` | `Git` 命令封装、porcelain 状态解析、`Patch`/`Hunk` 解析、部分暂存补丁生成、分支/pull/push |
+| `src/ui.rs` | HTML/CSS/JS 渲染：折叠上下文、hunk 工具条、分支菜单、右键菜单、命令日志 |
+| `src/protocol.rs` | 沙箱页面 `postMessage` 协议解析 |
+| `src/i18n.rs` | 中英文 UI 文案 |
+| `src/highlight.rs` | 轻量语法着色与 HTML 转义 |
+| `locales/zh-CN.json` | 清单字符串中文翻译 |
+| `icon.svg` | 侧边栏与插件图标 |
 
+## 能力与风险
 
-
-
-
-# Git Sentinel
-
-A custom Git side bar for OpenIDEA. It mirrors the Commit tool window: a branch
-header, a commit message box, a **Working Directory** section and a **Staged
-Files** section. Selecting a file shows its diff with added/removed lines
-highlighted. Buttons stage, unstage and discard changes and create the commit.
-
-The view is declared in `plugin.toml` and rendered by the plugin as a themed
-HTML body (`Body::Html`), so it follows the IDE light/dark theme. It talks to
-the plugin over `openidea.postMessage`.
-
-## Data sources
-
-- `git status --porcelain=v1 -z --untracked-files=all` — the working-tree and
-  index state, split into unstaged / staged files (including renames).
-- `git diff -- <path>` and `git diff --cached -- <path>` — the selected file's
-  unstaged and staged patches.
-- `host::pending_commit()` (`vcs.read`) — the commit draft the IDE is currently
-  preparing. Its message is used to prefill the message box, and its included
-  changes are shown as the "Included in Commit" count in the status line.
-
-## Capabilities and why they are needed
-
-| Capability | Risk | Why |
+| 能力 | 风险 | 原因 |
 | --- | --- | --- |
-| `project.read` | Low | Read the project root and run git in it. |
-| `vcs.read` | Low | Read the IDE's pending commit draft (`host::pending_commit`). |
-| `events` | Low | Refresh the side bar when `vcs-changed` fires. |
-| `process:git` | **High** | **Required** to run `git status`, `git diff`, `git rev-parse`, `git add`, `git restore`, `git reset`, `git commit` and `git log` in the project root. The plugin asks for the program name `git`; OpenIDEA resolves it on your `PATH` at consent time and pins the executable. Without this capability the view can only show the IDE's pending commit draft and all action buttons are disabled. |
+| `project.read` | 低 | 读取项目根目录、在根目录运行 git、打开编辑器位置 |
+| `vcs.read` | 低 | `host::pending_commit()` 读取 IDE 正在准备的提交草稿 |
+| `events` | 低 | `vcs-changed` 时刷新侧边栏 |
+| `process:git` | **高** | 运行 `git status` / `diff` / `apply` / `add` / `restore` / `commit` / `switch` / `pull` / `push`。授权时 IDE 在 `PATH` 中解析 `git` 并固定可执行文件 |
+| `clipboard` | 中（可选） | 右键菜单 Copy；拒绝后其它功能正常 |
 
-No network access, credentials, or files outside the project are used.
+`process:git` 会真实修改索引、工作树和分支，Discard Hunk / Discard All 不可由插件撤销，使用前请确认 diff。
 
-The `process:git` capability is intentionally high risk: this plugin changes
-your index and working tree when you press Stage / Unstage / Discard / Commit.
-Review the diff before pressing those buttons; Discard cannot be undone by the
-plugin.
-
-## Build, test and run locally
+## 构建与验证
 
 ```sh
+cargo fmt
 cargo test
 openidea-plugin check
 openidea-plugin build
 openidea-plugin link
 ```
 
-Then enable the plugin in **Settings › Plugins** (grant the listed
-capabilities) and open **Git Sentinel** in the right tool-window area, or run
-**Git Sentinel: Open Side Bar** from Find Action. Use
-**Git Sentinel: Refresh** after external git operations.
-
-`cargo test` uses the SDK's mock host; no IDE and no real git repository are
-needed. `openidea-plugin build` compiles the component to
-`dist/plugin.wasm` and validates it with `openidea-plugin check`.
+在 **设置 › 插件** 中允许权限后，打开右侧 **Merge** 工具窗口，或运行 **Merge: Open**。
+`cargo test` 使用 SDK 的 MockHost，不需要 IDE 或真实仓库。

@@ -125,11 +125,7 @@ const ZH: Strings = Strings {
 
 /// Pick the strings for a BCP 47 UI tag. Any Chinese tag uses `ZH`.
 pub fn strings(locale: &str) -> &'static Strings {
-    if locale.starts_with("zh") {
-        &ZH
-    } else {
-        &EN
-    }
+    if locale.starts_with("zh") { &ZH } else { &EN }
 }
 
 #[cfg(test)]
