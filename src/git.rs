@@ -65,6 +65,11 @@ impl Entry {
     pub fn untracked(&self) -> bool {
         self.index == '?' && self.worktree == '?'
     }
+
+    /// The whole file was deleted, in the index or in the working tree.
+    pub fn deleted(&self) -> bool {
+        self.index == 'D' || self.worktree == 'D'
+    }
 }
 
 /// Parse NUL-separated porcelain v1 records. Renames and copies carry a

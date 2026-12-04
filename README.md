@@ -45,9 +45,13 @@ https://google.github.io/styleguide/rustguide.html
 | 2. 工作区 M / 暂存区 S | `Section::badge()` 给行和 tab 统一前缀 `M` / `S`，暂存后同一文件在暂存区显示 `S` |
 | 3. commit 后清空输入框 | `commit` 成功后 `State::message.clear()` 并刷新 |
 | 4. ⑂ 切换分支、pull / push | `⑂ <branch> ▾` 展开本地分支列表（`git for-each-ref`），选择后 `git switch`；右侧两组按钮执行 `git pull` / `git push` |
-| 5. 不显示 `diff --git` | diff 只渲染 hunk 内容，不显示 `diff --git` / `index` / `---` / `+++` / `@@` 头；hunk 条只有两个行号；命令日志过滤 `git diff` |
-| 6. 优化界面闪烁 | 分支菜单、分组折叠、行选中、上下文折叠、自动换行全部在页面内处理，不刷新 frame；内联 diff 用 `post_view_message` 增量下发；输入提交信息不触发刷新；仅 git 状态真正变化时才 `refresh_view` |
+| 5. 不显示 `diff --git` | diff 只渲染 hunk 内容，不显示 `diff --git` / `index` / `---` / `+++` / `@@` 头；hunk 条只有两个行号 |
+| 6. 优化界面闪烁 | 分支菜单、分组三角、行选中、上下文折叠、自动换行全部在页面内处理，不刷新 frame；单个与批量内联 diff 均用 `post_view_message` 增量下发；输入提交信息不触发刷新；仅 git 状态真正变化时才 `refresh_view` |
 | 7. 更贴切的侧边栏标识 | `icon.svg`：两条分支汇合为一个提交的图形，插件与视图均使用它 |
+| 文件 tab 只展示文件内容 | `active_file` 存在时只渲染该文件的行 + 全部 hunk（含折叠未更改块），不渲染 Summary、Working Directory、Staged Files 列表；tab 栏仍保留 |
+| 分组三角 = 展开/收起本区所有 diff | `toggle-all` 一次把该区所有文件加入/移出 `expanded`，批量下发 `inline-all` 增量消息；文件列表始终可见 |
+| 整文件删除显示红色 D | `Entry::deleted()` → `badge_for` 返回 `D` + `badge-d`（`--openidea-danger`），行与 tab 一致 |
+| 暂存/提交/拉取/推送等展示命令 | `Git::commands` 记录每一次 `git` 调用，`record_commands` 不再过滤任何命令；首屏记录读取命令，之后动作命令追加且不会被刷新冲掉，日志上限 16 条 |
 | Precise and Flexible | 每个 hunk 提供 Stage Hunk / Discard Hunk / Unstage Hunk；选中一行或多行后 Stage Selected Lines 用 `git apply --cached` 拆分暂存（`build_partial_patch` 与 `git add -p` 同样的变换） |
 | Sublime Highlighting | `highlight.rs` 基于扩展名的轻量词法着色（关键字、字符串、注释、数字、函数、类型），覆盖常见语言；非完整 Sublime 语法引擎 |
 | Real Git | 所有操作走 `git` 进程，视图底部显示最近执行的精确命令文本 |

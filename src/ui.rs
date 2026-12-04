@@ -30,10 +30,10 @@ pub struct RenderInput<'a> {
     pub entries: &'a [Entry],
     pub message: &'a str,
     pub active_tab: &'a str,
+    /// A file tab, when one is active: only that file's content is rendered.
+    pub active_file: Option<(Section, String)>,
     pub expanded: &'a [(Section, String)],
     pub file_diffs: &'a [FileDiff<'a>],
-    pub working_open: bool,
-    pub staged_open: bool,
     pub hide_whitespace: bool,
     pub word_wrap: bool,
     pub included_paths: &'a [String],
@@ -65,6 +65,7 @@ button:disabled{opacity:.45;cursor:default}
 .tab.active{background:var(--openidea-bg-selected,rgba(128,128,128,.22));color:var(--openidea-fg-strong,#111)}
 .badge{display:inline-flex;align-items:center;justify-content:center;width:19px;height:19px;flex:none;border-radius:3px;font-size:11px;font-weight:700;color:var(--openidea-fg-on-accent,#fff);background:var(--openidea-warning,#e0a800)}
 .badge-s{background:var(--openidea-success,#2e7d32)}
+.badge-d{background:var(--openidea-danger,#c62828)}
 .composer{padding:9px 10px;border-bottom:1px solid var(--openidea-border,#ccc)}
 .composer-head{display:flex;align-items:baseline;gap:10px;color:var(--openidea-fg-muted,#777);font-size:11px}
 textarea{width:100%;min-height:42px;resize:vertical;font:inherit;padding:6px 8px;margin-top:4px;color:var(--openidea-fg,#333);background:var(--openidea-bg-input,rgba(255,255,255,.7));border:1px solid var(--openidea-border,#bbb);border-radius:4px}
@@ -150,13 +151,6 @@ const SCRIPT: &str = r#"<script>
   document.addEventListener('click',function(e){
     var br=e.target.closest('[data-branches]');
     if(br){ var bm=document.getElementById('branch-menu'); if(bm){ bm.hidden=!bm.hidden; } return; }
-    var tg=e.target.closest('[data-toggle-group]');
-    if(tg){
-      var body=tg.closest('.grp').querySelector('.grp-body');
-      if(body){ body.hidden=!body.hidden; tg.textContent=body.hidden?'▸':'▾'; }
-      send({t:'act',id:'toggle',sec:tg.getAttribute('data-toggle-group'),msg:msg?msg.value:''});
-      return;
-    }
     var mi=e.target.closest('[data-menu]');
     if(mi){ handleMenu(mi.getAttribute('data-menu')); hideMenu(); return; }
     var b=e.target.closest('[data-act]');
@@ -203,20 +197,36 @@ const SCRIPT: &str = r#"<script>
     else if(e.key.toLowerCase()==='c'){ if(ctxTarget){ handleMenu('copy'); e.preventDefault(); } }
   });
   if(msg){ msg.addEventListener('input',function(){ send({t:'msg',v:this.value}); }); }
+  function findFile(sec,path){
+    var files=document.querySelectorAll('.file');
+    for(var i=0;i<files.length;i++){
+      if(files[i].getAttribute('data-file-sec')===sec && files[i].getAttribute('data-file-path')===path){ return files[i]; }
+    }
+    return null;
+  }
+  function setInline(f,open,html){
+    var box=f.querySelector('.inline'); if(!box) return;
+    box.innerHTML=open?html:'';
+    box.hidden=!open;
+    var tri=f.querySelector('[data-act="expand"]'); if(tri){ tri.textContent=open?'▾':'▸'; }
+    var row=f.querySelector('.row'); if(row){ row.classList.toggle('expanded',!!open); }
+  }
   if(window.openidea && typeof openidea.onMessage==='function'){
     openidea.onMessage(function(text){
       var d; try{ d=JSON.parse(text); }catch(err){ return; }
-      if(d.t!=='inline') return;
-      var f=null, files=document.querySelectorAll('.file');
-      for(var i=0;i<files.length;i++){
-        if(files[i].getAttribute('data-file-sec')===d.sec && files[i].getAttribute('data-file-path')===d.path){ f=files[i]; break; }
+      if(d.t==='inline'){
+        var f=findFile(d.sec,d.path);
+        if(f){ setInline(f,d.open,d.html); }
+        return;
       }
-      if(!f) return;
-      var box=f.querySelector('.inline'); if(!box) return;
-      box.innerHTML=d.open?d.html:'';
-      box.hidden=!d.open;
-      var tri=f.querySelector('[data-act="expand"]'); if(tri){ tri.textContent=d.open?'▾':'▸'; }
-      var row=f.querySelector('.row'); if(row){ row.classList.toggle('expanded',!!d.open); }
+      if(d.t==='inline-all'){
+        (d.files||[]).forEach(function(item){
+          var f=findFile(d.sec,item.path);
+          if(f){ setInline(f,d.open,item.html||''); }
+        });
+        var tri=document.querySelector('[data-group-tri="'+d.sec+'"]');
+        if(tri){ tri.textContent=d.open?'▾':'▸'; }
+      }
     });
   }
 })();
@@ -345,6 +355,17 @@ pub fn render_inline_diff(options: &DiffOptions<'_>, file: &FileDiff<'_>) -> Str
     out
 }
 
+/// The badge letter and modifier class. A deleted file always shows a red D.
+fn badge_for(entry: &Entry, section: Section) -> (&'static str, &'static str) {
+    if entry.deleted() {
+        ("D", " badge-d")
+    } else if section == Section::Staged {
+        (section.badge(), " badge-s")
+    } else {
+        (section.badge(), "")
+    }
+}
+
 fn render_tabs(input: &RenderInput<'_>) -> String {
     let s = input.strings;
     let mut out = String::from(r#"<div class="tabs">"#);
@@ -368,12 +389,11 @@ fn render_tabs(input: &RenderInput<'_>) -> String {
             }
             let key = format!("{}:{}", section.key(), entry.path);
             let name = entry.path.rsplit(['/', '\\']).next().unwrap_or(&entry.path);
+            let (mark, badge) = badge_for(entry, section);
             out.push_str(&format!(
                 r#"<div class="tab{active}" data-tab="{key}"><span class="badge{badge}">{mark}</span>{name}</div>"#,
                 active = if input.active_tab == key { " active" } else { "" },
                 key = esc(&key),
-                badge = if section == Section::Staged { " badge-s" } else { "" },
-                mark = section.badge(),
                 name = esc(name)
             ));
         }
@@ -407,35 +427,99 @@ fn render_summary(input: &RenderInput<'_>) -> String {
     out
 }
 
-fn render_group(input: &RenderInput<'_>, section: Section) -> String {
-    let s = input.strings;
-    let options = DiffOptions {
-        strings: s,
-        word_wrap: input.word_wrap,
-    };
-    let items: Vec<&Entry> = input
+fn entries_in<'a>(input: &RenderInput<'a>, section: Section) -> Vec<&'a Entry> {
+    input
         .entries
         .iter()
         .filter(|entry| match section {
             Section::Working => entry.working(),
             Section::Staged => entry.staged(),
         })
-        .collect();
-    let open = match section {
-        Section::Working => input.working_open,
-        Section::Staged => input.staged_open,
+        .collect()
+}
+
+fn is_expanded(input: &RenderInput<'_>, section: Section, path: &str) -> bool {
+    input
+        .expanded
+        .iter()
+        .any(|(sec, p)| *sec == section && p == path)
+}
+
+/// One file row. `show_triangle` is false on a file tab, where the file is
+/// already open and there is nothing to expand.
+fn render_file_row(
+    input: &RenderInput<'_>,
+    entry: &Entry,
+    section: Section,
+    expanded: bool,
+    show_triangle: bool,
+) -> String {
+    let s = input.strings;
+    let key = section.key();
+    let path = esc(&entry.path);
+    let (mark, badge) = badge_for(entry, section);
+    let mut out = format!(
+        r#"<div class="row{active}">"#,
+        active = if expanded { " expanded" } else { "" }
+    );
+    if show_triangle {
+        out.push_str(&format!(
+            r#"<button class="disclose" data-act="expand" data-sec="{key}" data-path="{path}">{arrow}</button>"#,
+            arrow = if expanded { "▾" } else { "▸" }
+        ));
+    }
+    out.push_str(&format!(
+        r#"<span class="badge{badge}">{mark}</span><span class="path" data-select="1" data-sec="{key}" data-path="{path}" title="{path}">{path}</span>"#
+    ));
+    if let Some(old) = &entry.old_path {
+        out.push_str(&format!(r#"<span class="old">{} →</span>"#, esc(old)));
+    }
+    match section {
+        Section::Working => {
+            out.push_str(&format!(
+                r#"<button data-act="discard" data-path="{path}">{}</button>"#,
+                esc(s.discard)
+            ));
+            out.push_str(&format!(
+                r#"<button data-act="stage" data-path="{path}">{}</button>"#,
+                esc(s.stage)
+            ));
+        }
+        Section::Staged => {
+            out.push_str(&format!(
+                r#"<button data-act="unstage" data-path="{path}">{}</button>"#,
+                esc(s.unstage)
+            ));
+        }
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn render_group(input: &RenderInput<'_>, section: Section) -> String {
+    let s = input.strings;
+    let options = DiffOptions {
+        strings: s,
+        word_wrap: input.word_wrap,
     };
+    let items = entries_in(input, section);
     let key = section.key();
     let title = if section == Section::Working {
         s.working_directory
     } else {
         s.staged_files
     };
+    // The group triangle expands / collapses every file's inline diff.
+    let all_expanded = !items.is_empty()
+        && items
+            .iter()
+            .all(|entry| is_expanded(input, section, &entry.path));
 
     let mut out = String::from(r#"<section class="grp"><div class="grp-head">"#);
     out.push_str(&format!(
-        r#"<button class="disclose" data-toggle-group="{key}">{arrow}</button><span class="grp-title">{title}</span><span class="count">{count}</span><span class="spacer"></span>"#,
-        arrow = if open { "▾" } else { "▸" },
+        r#"<button class="disclose" data-act="toggle-all" data-sec="{key}" data-group-tri="{key}" title="{hint}">{arrow}</button><span class="grp-title">{title}</span><span class="count">{count}</span><span class="spacer"></span>"#,
+        hint = esc(s.toggle_all),
+        arrow = if all_expanded { "▾" } else { "▸" },
         title = esc(title),
         count = items.len()
     ));
@@ -457,53 +541,15 @@ fn render_group(input: &RenderInput<'_>, section: Section) -> String {
             ));
         }
     }
-    out.push_str("</div>");
-    out.push_str(&format!(
-        r#"<div class="grp-body"{hidden}>"#,
-        hidden = if open { "" } else { " hidden" }
-    ));
+    out.push_str(r#"</div><div class="grp-body">"#);
 
     for entry in &items {
         let path = esc(&entry.path);
-        let expanded = input
-            .expanded
-            .iter()
-            .any(|(sec, p)| *sec == section && p == &entry.path);
+        let expanded = is_expanded(input, section, &entry.path);
         out.push_str(&format!(
-            r#"<div class="file" data-file-sec="{key}" data-file-path="{path}"><div class="row{active}">"#,
-            active = if expanded { " expanded" } else { "" }
+            r#"<div class="file" data-file-sec="{key}" data-file-path="{path}">"#
         ));
-        out.push_str(&format!(
-            r#"<button class="disclose" data-act="expand" data-sec="{key}" data-path="{path}">{arrow}</button>"#,
-            arrow = if expanded { "▾" } else { "▸" }
-        ));
-        out.push_str(&format!(
-            r#"<span class="badge{badge}">{mark}</span><span class="path" data-select="1" data-sec="{key}" data-path="{path}" title="{path}">{path}</span>"#,
-            badge = if section == Section::Staged { " badge-s" } else { "" },
-            mark = section.badge()
-        ));
-        if let Some(old) = &entry.old_path {
-            out.push_str(&format!(r#"<span class="old">{} →</span>"#, esc(old)));
-        }
-        match section {
-            Section::Working => {
-                out.push_str(&format!(
-                    r#"<button data-act="discard" data-path="{path}">{}</button>"#,
-                    esc(s.discard)
-                ));
-                out.push_str(&format!(
-                    r#"<button data-act="stage" data-path="{path}">{}</button>"#,
-                    esc(s.stage)
-                ));
-            }
-            Section::Staged => {
-                out.push_str(&format!(
-                    r#"<button data-act="unstage" data-path="{path}">{}</button>"#,
-                    esc(s.unstage)
-                ));
-            }
-        }
-        out.push_str("</div>");
+        out.push_str(&render_file_row(input, entry, section, expanded, true));
         let inline = input
             .file_diffs
             .iter()
@@ -516,6 +562,39 @@ fn render_group(input: &RenderInput<'_>, section: Section) -> String {
         ));
     }
     out.push_str("</div></section>");
+    out
+}
+
+/// A file tab shows only that file: its row and its diff. No Summary, no
+/// Working Directory / Staged Files lists.
+fn render_file_tab(input: &RenderInput<'_>, section: Section, path: &str) -> String {
+    let s = input.strings;
+    let options = DiffOptions {
+        strings: s,
+        word_wrap: input.word_wrap,
+    };
+    let mut out = String::new();
+    let Some(entry) = input.entries.iter().find(|e| e.path == path) else {
+        return format!(r#"<div class="empty">{}</div>"#, esc(s.no_changes));
+    };
+    out.push_str(&format!(
+        r#"<div class="file" data-file-sec="{key}" data-file-path="{path}">"#,
+        key = section.key(),
+        path = esc(path)
+    ));
+    out.push_str(&render_file_row(input, entry, section, true, false));
+    let inline = input
+        .file_diffs
+        .iter()
+        .find(|d| d.section == section && d.path == path)
+        .map(|d| render_inline_diff(&options, d))
+        .unwrap_or_else(|| {
+            format!(
+                r#"<div class="hunk"><div class="empty">{}</div></div>"#,
+                esc(s.no_changes)
+            )
+        });
+    out.push_str(&format!(r#"<div class="inline">{inline}</div></div>"#));
     out
 }
 
@@ -617,11 +696,16 @@ pub fn render(input: &RenderInput<'_>) -> String {
     }
     out.push_str("</div>");
 
-    if input.active_tab == "summary" {
-        out.push_str(&render_summary(input));
+    match &input.active_file {
+        Some((section, path)) => out.push_str(&render_file_tab(input, *section, path)),
+        None => {
+            if input.active_tab == "summary" {
+                out.push_str(&render_summary(input));
+            }
+            out.push_str(&render_group(input, Section::Working));
+            out.push_str(&render_group(input, Section::Staged));
+        }
     }
-    out.push_str(&render_group(input, Section::Working));
-    out.push_str(&render_group(input, Section::Staged));
     out.push_str(&render_menu(input));
 
     if !input.commands.is_empty() {
@@ -657,10 +741,9 @@ mod tests {
             entries,
             message: "Add index",
             active_tab: "summary",
+            active_file: None,
             expanded: &[],
             file_diffs: diffs,
-            working_open: true,
-            staged_open: true,
             hide_whitespace: false,
             word_wrap: false,
             included_paths: &[],
@@ -750,5 +833,72 @@ mod tests {
         assert!(html.contains("暂存此块"));
         assert!(html.contains("class=\"dl add\""));
         assert!(!html.contains("@@ -1,7"), "hunk header is not displayed");
+    }
+
+    #[test]
+    fn a_file_tab_shows_only_that_file_not_the_summary_lists() {
+        let s = strings("en");
+        let patch = parse_patch("@@ -1 +1 @@\n-old\n+new\n");
+        let entries = vec![
+            Entry {
+                path: "a.rs".into(),
+                old_path: None,
+                index: ' ',
+                worktree: 'M',
+            },
+            Entry {
+                path: "b.rs".into(),
+                old_path: None,
+                index: 'M',
+                worktree: ' ',
+            },
+        ];
+        let patches = [patch];
+        let diffs = [FileDiff {
+            section: Section::Working,
+            path: "a.rs",
+            patch: &patches[0],
+        }];
+        let branches: Vec<String> = vec![];
+        let commands: Vec<String> = vec![];
+        let mut data = input(s, &entries, &diffs, &branches, &commands);
+        data.active_tab = "wd:a.rs";
+        data.active_file = Some((Section::Working, "a.rs".into()));
+        let html = render(&data);
+        assert!(
+            !html.contains("Working Directory"),
+            "no summary section on a file tab"
+        );
+        assert!(
+            !html.contains("Staged Files"),
+            "no summary section on a file tab"
+        );
+        assert!(
+            !html.contains("data-act=\"toggle-all\""),
+            "no group triangle"
+        );
+        assert!(
+            !html.contains("data-file-path=\"b.rs\""),
+            "only the active file has a content row"
+        );
+        assert!(html.contains("data-act=\"stage-hunk\""));
+        assert!(html.contains("class=\"dl add\""));
+    }
+
+    #[test]
+    fn deleted_files_show_a_red_d_badge() {
+        let s = strings("en");
+        let entries = vec![Entry {
+            path: "gone.rs".into(),
+            old_path: None,
+            index: ' ',
+            worktree: 'D',
+        }];
+        let diffs: Vec<FileDiff<'_>> = vec![];
+        let branches: Vec<String> = vec![];
+        let commands: Vec<String> = vec![];
+        let html = render(&input(s, &entries, &diffs, &branches, &commands));
+        assert!(html.contains("badge-d\">D<"));
+        assert!(html.contains("data-act=\"toggle-all\""));
     }
 }

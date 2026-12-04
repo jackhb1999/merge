@@ -43,6 +43,7 @@ pub struct Strings {
     pub files: &'static str,
     pub file: &'static str,
     pub author: &'static str,
+    pub toggle_all: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -82,6 +83,7 @@ const EN: Strings = Strings {
     files: "files",
     file: "file",
     author: "Author",
+    toggle_all: "Expand or collapse every file's diff in this section",
 };
 
 const ZH: Strings = Strings {
@@ -121,6 +123,7 @@ const ZH: Strings = Strings {
     files: "个文件",
     file: "个文件",
     author: "作者",
+    toggle_all: "展开或收起本区所有文件的 diff",
 };
 
 /// Pick the strings for a BCP 47 UI tag. Any Chinese tag uses `ZH`.

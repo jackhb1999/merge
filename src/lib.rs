@@ -21,7 +21,7 @@ use protocol::{Action, Message};
 use ui::{FileDiff, RenderInput};
 
 const VIEW: &str = "merge";
-const COMMAND_LOG_LIMIT: usize = 8;
+const COMMAND_LOG_LIMIT: usize = 16;
 
 #[derive(Debug)]
 struct State {
@@ -29,8 +29,6 @@ struct State {
     active_tab: String,
     /// Files whose inline diff is expanded in the summary list.
     expanded: Vec<(Section, String)>,
-    working_open: bool,
-    staged_open: bool,
     hide_whitespace: bool,
     word_wrap: bool,
     command_log: Vec<String>,
@@ -44,8 +42,6 @@ impl Default for State {
             message: String::new(),
             active_tab: "summary".into(),
             expanded: Vec::new(),
-            working_open: true,
-            staged_open: true,
             hide_whitespace: false,
             word_wrap: false,
             command_log: Vec::new(),
@@ -140,13 +136,8 @@ fn run_git_action(
 
 impl Merge {
     fn record_commands(&mut self, commands: Vec<String>) {
-        // `git diff` is an implementation detail of reading a file; showing it
-        // in the command log is noise (and the `diff --git` header is hidden).
-        self.state.command_log.extend(
-            commands
-                .into_iter()
-                .filter(|command| !command.starts_with("git diff")),
-        );
+        // Every git invocation is shown, including the reads behind a view.
+        self.state.command_log.extend(commands);
         let excess = self
             .state
             .command_log
@@ -160,13 +151,66 @@ impl Merge {
     fn apply_action(&mut self, action: &Action, ctx: &Invocation) -> Result<(), Error> {
         // Actions that only change view state need no repository access.
         match action.id.as_str() {
-            "toggle" => {
-                if let Some(section) = action.section {
-                    match section {
-                        Section::Working => self.state.working_open = !self.state.working_open,
-                        Section::Staged => self.state.staged_open = !self.state.staged_open,
+            "toggle-all" => {
+                let Some(section) = action.section else {
+                    return Ok(());
+                };
+                let Some(project) = ctx.project() else {
+                    return Ok(());
+                };
+                let mut git = Git::new(&project);
+                let entries = git.status()?;
+                let paths: Vec<String> = entries
+                    .iter()
+                    .filter(|entry| match section {
+                        Section::Working => entry.working(),
+                        Section::Staged => entry.staged(),
+                    })
+                    .map(|entry| entry.path.clone())
+                    .collect();
+                let all = !paths.is_empty()
+                    && paths
+                        .iter()
+                        .all(|path| self.state.expanded.contains(&(section, path.clone())));
+                if all {
+                    self.state.expanded.retain(|(sec, _)| *sec != section);
+                } else {
+                    for path in &paths {
+                        let key = (section, path.clone());
+                        if !self.state.expanded.contains(&key) {
+                            self.state.expanded.push(key);
+                        }
                     }
                 }
+
+                let mut files = Vec::new();
+                if !all {
+                    let options = ui::DiffOptions {
+                        strings: i18n::strings(&host::locale()),
+                        word_wrap: self.state.word_wrap,
+                    };
+                    for path in &paths {
+                        let diff = git
+                            .diff(path, section, self.state.hide_whitespace)
+                            .unwrap_or_default();
+                        let patch = parse_patch(&diff);
+                        let file = FileDiff {
+                            section,
+                            path: path.as_str(),
+                            patch: &patch,
+                        };
+                        let html = ui::render_inline_diff(&options, &file);
+                        files.push(serde_json::json!({ "path": path, "html": html }));
+                    }
+                }
+                self.record_commands(std::mem::take(&mut git.commands));
+                let payload = serde_json::json!({
+                    "t": "inline-all",
+                    "sec": section.key(),
+                    "open": !all,
+                    "files": files,
+                });
+                host::post_view_message(VIEW, &payload.to_string())?;
                 return Ok(());
             }
             "expand" => {
@@ -341,8 +385,25 @@ impl Views for Merge {
         self.state
             .expanded
             .retain(|(section, path)| find_entry(&entries, *section, path).is_some());
+
+        // A file tab shows only that file, so its diff is needed even when the
+        // file is not expanded in the Summary list.
+        let active_file = self
+            .state
+            .active_tab
+            .split_once(':')
+            .and_then(|(key, path)| {
+                Section::from_key(key).map(|section| (section, path.to_owned()))
+            })
+            .filter(|(section, path)| find_entry(&entries, *section, path).is_some());
+        let mut keys = self.state.expanded.clone();
+        if let Some(key) = &active_file
+            && !keys.contains(key)
+        {
+            keys.push(key.clone());
+        }
         let mut patches: Vec<(Section, String, Patch)> = Vec::new();
-        for (section, path) in &self.state.expanded {
+        for (section, path) in &keys {
             let diff = git
                 .diff(path, *section, self.state.hide_whitespace)
                 .unwrap_or_default();
@@ -356,7 +417,13 @@ impl Views for Merge {
                 patch,
             })
             .collect();
-        self.record_commands(std::mem::take(&mut git.commands));
+
+        // Seed the log once with the reads that built the first view. Action
+        // commands are appended afterwards and stay visible across refreshes.
+        let read_commands = std::mem::take(&mut git.commands);
+        if self.state.command_log.is_empty() {
+            self.record_commands(read_commands);
+        }
 
         let html = ui::render(&RenderInput {
             strings,
@@ -366,10 +433,9 @@ impl Views for Merge {
             entries: &entries,
             message: &self.state.message,
             active_tab: &self.state.active_tab,
+            active_file: active_file.clone(),
             expanded: &self.state.expanded,
             file_diffs: &file_diffs,
-            working_open: self.state.working_open,
-            staged_open: self.state.staged_open,
             hide_whitespace: self.state.hide_whitespace,
             word_wrap: self.state.word_wrap,
             included_paths: &included,
@@ -424,7 +490,7 @@ impl Views for Merge {
                         let refresh = !matches!(
                             action.id.as_str(),
                             "branches"
-                                | "toggle"
+                                | "toggle-all"
                                 | "expand"
                                 | "word-wrap"
                                 | "copy"
@@ -648,5 +714,73 @@ mod tests {
         let ctx = host.invocation();
         let html = html_of(Merge::default().render(VIEW, None, &ctx).unwrap());
         assert!(html.contains("Add index to readme"));
+    }
+
+    #[test]
+    fn a_file_tab_shows_only_the_files_content() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"tab","key":"wd:README.md"}"#), &ctx)
+            .unwrap();
+        let html = html_of(plugin.render(VIEW, None, &ctx).unwrap());
+        assert!(!html.contains("Working Directory"));
+        assert!(!html.contains("Staged Files"));
+        assert!(html.contains("data-act=\"stage-hunk\""));
+        assert!(html.contains("README.md"));
+    }
+
+    #[test]
+    fn group_triangle_expands_and_collapses_every_file() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"toggle-all","sec":"wd","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            plugin.state.expanded,
+            vec![(Section::Working, "README.md".to_owned())]
+        );
+        assert!(host.view_messages().iter().any(|(view, text)| {
+            view.as_str() == VIEW && text.contains("inline-all") && text.contains("\"open\":true")
+        }));
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"toggle-all","sec":"wd","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        assert!(plugin.state.expanded.is_empty());
+    }
+
+    #[test]
+    fn every_git_action_is_listed_in_the_command_area() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        for raw in [
+            r#"{"t":"act","id":"stage","path":"README.md","msg":""}"#,
+            r#"{"t":"act","id":"commit","msg":"ship"}"#,
+            r#"{"t":"act","id":"pull","msg":""}"#,
+            r#"{"t":"act","id":"push","msg":""}"#,
+        ] {
+            plugin.handle(VIEW, action(raw), &ctx).unwrap();
+        }
+        let html = html_of(plugin.render(VIEW, None, &ctx).unwrap());
+        for expected in [
+            "git add -- README.md",
+            "git commit -m ship",
+            "git pull",
+            "git push",
+        ] {
+            assert!(html.contains(expected), "missing command {expected}");
+        }
     }
 }
