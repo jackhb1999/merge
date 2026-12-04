@@ -1,0 +1,30 @@
+id = "jackhb1999.git-sentinel"
+name = "Git Sentinel"
+version = "0.1.0"
+description = "A custom Git side bar: working-tree and staged files with diffs, plus stage, unstage, discard and commit."
+authors = ["jackhb1999"]
+license = "MIT"
+change-notes = "0.1.0 — first release: commit side bar with working directory / staged files, diffs and actions."
+categories = ["vcs"]
+engines.openidea = "^1.20"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:git-sentinel", "on-event:vcs-changed", "on-command:*"]
+
+[capabilities]
+required = ["project.read", "vcs.read", "events", "process:git"]
+
+[[contributes.views]]
+id = "git-sentinel"
+title = "Git Sentinel"
+icon = "vcs"
+location = "right"
+
+[[contributes.commands]]
+id = "refresh"
+title = "Git Sentinel: Refresh"
+category = "Git Sentinel"
+
+[[contributes.commands]]
+id = "open"
+title = "Git Sentinel: Open Side Bar"
+category = "Git Sentinel"
