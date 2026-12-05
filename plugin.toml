@@ -1,10 +1,10 @@
 id = "jackhb1999.merge"
 name = "Merge"
-version = "0.2.0"
+version = "0.2.1"
 description = "A precise Git commit side bar: inline diffs, line/hunk staging, branch switching, pull/push and an exact git command log."
 authors = ["jackhb1999"]
 license = "MIT"
-change-notes = "0.2.0 — Merge UI: inline hunk expansion, line-by-line staging, syntax highlighting, branch switcher, pull/push, Chinese and English."
+change-notes = "0.2.1 — Staging fidelity and a flicker-free view: the staged file keeps its final newline and its CRLF bytes, `+++` and `---` inside a hunk count as content, and the sidebar updates in place instead of reloading."
 categories = ["vcs"]
 icon = "icon.svg"
 engines.openidea = "^1.20"
