@@ -1,10 +1,10 @@
 id = "jackhb1999.merge"
 name = "Merge"
-version = "0.2.1"
+version = "0.2.2"
 description = "A precise Git commit side bar: inline diffs, line/hunk staging, branch switching, pull/push and an exact git command log."
 authors = ["jackhb1999"]
 license = "MIT"
-change-notes = "0.2.1 — Staging fidelity and a flicker-free view: the staged file keeps its final newline and its CRLF bytes, `+++` and `---` inside a hunk count as content, and the sidebar updates in place instead of reloading."
+change-notes = "0.2.2 — A click no longer rebuilds the page: only the changed parts are sent and the page patches them, the diffs are not read again, and every message stays below the size the IDE allows."
 categories = ["vcs"]
 icon = "icon.svg"
 engines.openidea = "^1.20"

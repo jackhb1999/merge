@@ -22,6 +22,9 @@ use ui::{FileDiff, RenderInput};
 
 const VIEW: &str = "merge";
 const COMMAND_LOG_LIMIT: usize = 16;
+/// The biggest markup one message carries. The IDE refuses a message of more
+/// than 8 MiB, and a smaller message keeps the page responsive.
+const MESSAGE_LIMIT: usize = 1 << 20;
 
 #[derive(Debug)]
 struct State {
@@ -38,6 +41,63 @@ struct State {
     view_ready: bool,
     /// The status line of the last read.
     status: String,
+    /// The files of the last read, so a click does not need the status again.
+    entries: Vec<Entry>,
+    /// The diffs that were read, so a click does not run `git diff` again.
+    diffs: Vec<(Section, String, Patch)>,
+    /// Whether the diffs must be read again.
+    diffs_dirty: bool,
+    /// What the page already shows, so only the changed parts are sent.
+    sent: Sent,
+}
+
+/// What the page shows, so only what changed is sent to it.
+///
+/// Sending the whole view on every click rebuilt the page and made it flash;
+/// the page patches the parts that changed instead.
+#[derive(Debug, Default)]
+struct Sent {
+    /// `summary` or `tab`: the mode of the content region.
+    mode: Option<&'static str>,
+    /// The markup of the summary box.
+    summary: String,
+    /// The groups: the section, the header and the files.
+    groups: Vec<(Section, String, Vec<(String, String, bool)>)>,
+    /// The diffs that were sent: the section, the path and the markup.
+    inlines: Vec<(Section, String, String)>,
+    /// The file a tab shows: the section, the path and the row.
+    tab: Option<(Section, String, String)>,
+}
+
+impl Sent {
+    /// The files of a group that were sent.
+    fn group(&self, section: Section) -> Option<&Vec<(String, String, bool)>> {
+        self.groups
+            .iter()
+            .find(|(sec, _, _)| *sec == section)
+            .map(|(_, _, files)| files)
+    }
+
+    /// Remember the files of a group.
+    fn set_group(&mut self, section: Section, head: String, files: Vec<(String, String, bool)>) {
+        self.groups.retain(|(sec, _, _)| *sec != section);
+        self.groups.push((section, head, files));
+    }
+
+    /// The markup of a diff that was sent.
+    fn inline(&self, section: Section, path: &str) -> Option<&String> {
+        self.inlines
+            .iter()
+            .find(|(sec, p, _)| *sec == section && p == path)
+            .map(|(_, _, html)| html)
+    }
+
+    /// Remember the markup of a diff.
+    fn set_inline(&mut self, section: Section, path: &str, html: String) {
+        self.inlines
+            .retain(|(sec, p, _)| !(*sec == section && p == path));
+        self.inlines.push((section, path.to_owned(), html));
+    }
 }
 
 impl Default for State {
@@ -53,6 +113,10 @@ impl Default for State {
             info: None,
             view_ready: false,
             status: String::new(),
+            entries: Vec::new(),
+            diffs: Vec::new(),
+            diffs_dirty: true,
+            sent: Sent::default(),
         }
     }
 }
@@ -90,6 +154,38 @@ fn required_path(action: &Action) -> Result<&str, Error> {
         .path
         .as_deref()
         .ok_or_else(|| Error::Invalid("This action needs a file path.".into()))
+}
+
+/// The markup of a diff with the other word wrap setting.
+///
+/// The page toggles the class itself, so the markup the plugin remembers has
+/// to be toggled too: otherwise the diff is sent again for nothing.
+fn flip_word_wrap(html: &str) -> String {
+    if html.contains(r#"class="diff wrap""#) {
+        html.replace(r#"class="diff wrap""#, r#"class="diff""#)
+    } else {
+        html.replace(r#"class="diff""#, r#"class="diff wrap""#)
+    }
+}
+
+/// Split the items of a group into chunks that fit in one message.
+fn split_items(items: Vec<serde_json::Value>, limit: usize) -> Vec<Vec<serde_json::Value>> {
+    let mut chunks: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut current: Vec<serde_json::Value> = Vec::new();
+    let mut size = 0;
+    for item in items {
+        let length = item.to_string().len();
+        if !current.is_empty() && size + length > limit {
+            chunks.push(std::mem::take(&mut current));
+            size = 0;
+        }
+        size += length;
+        current.push(item);
+    }
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 /// Run the git part of an action. The caller records the commands afterwards.
@@ -201,13 +297,36 @@ impl Merge {
         {
             keys.push(key.clone());
         }
-        let mut patches: Vec<(Section, String, Patch)> = Vec::new();
+
+        // The diffs are read again only when the repository changed or when a
+        // file was opened for the first time: a click must not run `git diff`
+        // for every file that is expanded.
+        let mut cache = std::mem::take(&mut self.state.diffs);
+        if self.state.diffs_dirty {
+            cache.clear();
+            self.state.diffs_dirty = false;
+        }
         for (section, path) in &keys {
+            if cache.iter().any(|(s, p, _)| s == section && p == path) {
+                continue;
+            }
             let diff = git
                 .diff(path, *section, self.state.hide_whitespace)
                 .unwrap_or_default();
-            patches.push((*section, path.clone(), parse_patch(&diff)));
+            cache.push((*section, path.clone(), parse_patch(&diff)));
         }
+        cache.retain(|(s, p, _)| keys.iter().any(|(ks, kp)| ks == s && kp == p));
+        let patches: Vec<(Section, String, Patch)> = keys
+            .iter()
+            .filter_map(|(section, path)| {
+                cache
+                    .iter()
+                    .find(|(s, p, _)| s == section && p == path)
+                    .map(|(s, p, patch)| (*s, p.clone(), patch.clone()))
+            })
+            .collect();
+        self.state.diffs = cache;
+        self.state.entries = entries.clone();
         Snapshot {
             entries,
             branch,
@@ -222,15 +341,6 @@ impl Merge {
 
     /// The parts of the view for a snapshot.
     fn regions(&self, snapshot: &Snapshot) -> ui::Regions {
-        let file_diffs: Vec<FileDiff<'_>> = snapshot
-            .patches
-            .iter()
-            .map(|(section, path, patch)| FileDiff {
-                section: *section,
-                path: path.as_str(),
-                file: patch.first(),
-            })
-            .collect();
         ui::render_regions(&RenderInput {
             strings: i18n::strings(&host::locale()),
             branch: &snapshot.branch,
@@ -241,7 +351,6 @@ impl Merge {
             active_tab: &self.state.active_tab,
             active_file: snapshot.active_file.clone(),
             expanded: &self.state.expanded,
-            file_diffs: &file_diffs,
             hide_whitespace: self.state.hide_whitespace,
             word_wrap: self.state.word_wrap,
             included_paths: &snapshot.included,
@@ -275,12 +384,8 @@ impl Merge {
         let strings = i18n::strings(&host::locale());
         let Some(project) = ctx.project() else {
             let payload = serde_json::json!({
-                "t": "state",
-                "tab": self.state.active_tab.clone(),
-                "content": format!(
-                    r#"<div class="empty">{}</div>"#,
-                    ui::escape(strings.no_project)
-                ),
+                "t": "summary",
+                "html": format!(r#"<div class="empty">{}</div>"#, ui::escape(strings.no_project)),
             });
             host::post_view_message(VIEW, &payload.to_string())?;
             return Ok(());
@@ -310,12 +415,15 @@ impl Merge {
             "commit": regions.commit,
             "cursor": regions.cursor,
             "status": regions.status,
-            "content": regions.content,
             "cmdlog": regions.cmdlog,
             "author": regions.author,
             "message": self.state.message.clone(),
         });
         host::post_view_message(VIEW, &payload.to_string())?;
+
+        // The content region: the summary with the groups, or the file a tab
+        // shows. Only the parts that changed are sent.
+        self.push_content(&snapshot, &regions)?;
 
         // The status line of the tool window shows the counts. Asking for a
         // new render is safe: the document is the same, so the IDE keeps the
@@ -328,20 +436,173 @@ impl Merge {
         Ok(())
     }
 
-    /// Send the content of the active tab, when the user opens another file.
-    fn push_content(&mut self, ctx: &Invocation) -> Result<(), Error> {
-        let Some(project) = ctx.project() else {
-            return Ok(());
-        };
-        let mut git = Git::new(&project);
-        let snapshot = self.snapshot(&mut git);
-        let regions = self.regions(&snapshot);
-        let payload = serde_json::json!({
-            "t": "tab",
-            "key": self.state.active_tab.clone(),
-            "content": regions.content,
-        });
-        host::post_view_message(VIEW, &payload.to_string())?;
+    /// Send the content region: the summary with the groups, or the file a
+    /// tab shows.
+    ///
+    /// The page patches its DOM, so only what changed is sent. The whole
+    /// region is sent again when the mode changes, because the page rebuilds
+    /// it then.
+    fn push_content(&mut self, snapshot: &Snapshot, regions: &ui::Regions) -> Result<(), Error> {
+        if let Some(tab) = &regions.tab {
+            if self.state.sent.mode != Some("tab") {
+                self.state.sent = Sent::default();
+            }
+            self.state.sent.mode = Some("tab");
+            // The page rebuilds the region when another file is opened, so
+            // the row is only sent again when it changed.
+            let changed = match &self.state.sent.tab {
+                Some((section, path, row)) => {
+                    *section != tab.section || path != &tab.path || row != &tab.row
+                }
+                None => true,
+            };
+            if changed {
+                self.state.sent.tab.clone_from(&Some((
+                    tab.section,
+                    tab.path.clone(),
+                    tab.row.clone(),
+                )));
+                let payload = serde_json::json!({
+                    "t": "tab",
+                    "key": self.state.active_tab.clone(),
+                    "sec": tab.section.key(),
+                    "path": tab.path,
+                    "row": tab.row,
+                });
+                host::post_view_message(VIEW, &payload.to_string())?;
+            }
+            let files = vec![(tab.section, tab.path.clone())];
+            return self.push_inlines(snapshot, &files);
+        }
+
+        if self.state.sent.mode != Some("summary") {
+            self.state.sent = Sent::default();
+        }
+        self.state.sent.mode = Some("summary");
+
+        if self.state.sent.summary != regions.summary {
+            self.state.sent.summary = regions.summary.clone();
+            let payload = serde_json::json!({
+                "t": "summary",
+                "html": regions.summary,
+            });
+            host::post_view_message(VIEW, &payload.to_string())?;
+        }
+
+        for group in &regions.groups {
+            let files: Vec<(String, String, bool)> = group
+                .files
+                .iter()
+                .map(|file| (file.path.clone(), file.row.clone(), file.open))
+                .collect();
+            let head = group.head.clone();
+            let changed = match self.state.sent.group(group.section) {
+                Some(old) => *old != files,
+                None => true,
+            } || self
+                .state
+                .sent
+                .groups
+                .iter()
+                .find(|(sec, _, _)| *sec == group.section)
+                .map(|(_, old, _)| old != &head)
+                .unwrap_or(true);
+            if !changed {
+                continue;
+            }
+            self.state
+                .sent
+                .set_group(group.section, head.clone(), files.clone());
+            let items: Vec<serde_json::Value> = group
+                .files
+                .iter()
+                .map(|file| {
+                    serde_json::json!({
+                        "path": file.path,
+                        "row": file.row,
+                        "open": file.open,
+                    })
+                })
+                .collect();
+            // A group with many files is split over several messages.
+            let chunks = split_items(items, MESSAGE_LIMIT);
+            let total = chunks.len();
+            for (part, chunk) in chunks.into_iter().enumerate() {
+                let payload = serde_json::json!({
+                    "t": "files",
+                    "sec": group.section.key(),
+                    "head": head,
+                    "items": chunk,
+                    "part": part,
+                    "last": part + 1 == total,
+                });
+                host::post_view_message(VIEW, &payload.to_string())?;
+            }
+        }
+        let files: Vec<(Section, String)> = snapshot
+            .patches
+            .iter()
+            .map(|(section, path, _)| (*section, path.clone()))
+            .collect();
+        self.push_inlines(snapshot, &files)
+    }
+
+    /// Send the diffs of the files that are shown.
+    ///
+    /// A diff that did not change is not sent again, and a diff that is too
+    /// big for one message is split over several.
+    fn push_inlines(
+        &mut self,
+        snapshot: &Snapshot,
+        files: &[(Section, String)],
+    ) -> Result<(), Error> {
+        // The files that are not shown any more are forgotten, so their diff
+        // is sent again when they are opened again.
+        self.state
+            .sent
+            .inlines
+            .retain(|(section, path, _)| files.contains(&(*section, path.clone())));
+
+        for (section, path) in files {
+            let Some((_, _, patch)) = snapshot
+                .patches
+                .iter()
+                .find(|(s, p, _)| s == section && p == path)
+            else {
+                continue;
+            };
+            let options = ui::DiffOptions {
+                strings: i18n::strings(&host::locale()),
+                word_wrap: self.state.word_wrap,
+            };
+            let file = FileDiff {
+                section: *section,
+                path: path.as_str(),
+                file: patch.first(),
+            };
+            let fragments = ui::render_inline_fragments(&options, &file);
+            let html = fragments.concat();
+            if self.state.sent.inline(*section, path) == Some(&html) {
+                continue;
+            }
+            self.state.sent.set_inline(*section, path, html);
+            let payload = serde_json::json!({
+                "t": "inline",
+                "sec": section.key(),
+                "path": path,
+                "open": true,
+            });
+            host::post_view_message(VIEW, &payload.to_string())?;
+            for chunk in ui::pack_chunks(fragments, MESSAGE_LIMIT) {
+                let payload = serde_json::json!({
+                    "t": "chunk",
+                    "sec": section.key(),
+                    "path": path,
+                    "html": chunk,
+                });
+                host::post_view_message(VIEW, &payload.to_string())?;
+            }
+        }
         Ok(())
     }
 
@@ -365,12 +626,19 @@ impl Merge {
                 let Some(section) = action.section else {
                     return Ok(());
                 };
-                let Some(project) = ctx.project() else {
-                    return Ok(());
-                };
-                let mut git = Git::new(&project);
-                let entries = git.status()?;
-                let paths: Vec<String> = entries
+                // The files of the section are known from the last read; the
+                // status is read again when there was none yet.
+                if self.state.entries.is_empty() {
+                    let Some(project) = ctx.project() else {
+                        return Ok(());
+                    };
+                    let mut git = Git::new(&project);
+                    self.state.entries = git.status()?;
+                    self.record_commands(std::mem::take(&mut git.commands));
+                }
+                let paths: Vec<String> = self
+                    .state
+                    .entries
                     .iter()
                     .filter(|entry| match section {
                         Section::Working => entry.working(),
@@ -392,35 +660,8 @@ impl Merge {
                         }
                     }
                 }
-
-                let mut files = Vec::new();
-                if !all {
-                    let options = ui::DiffOptions {
-                        strings: i18n::strings(&host::locale()),
-                        word_wrap: self.state.word_wrap,
-                    };
-                    for path in &paths {
-                        let diff = git
-                            .diff(path, section, self.state.hide_whitespace)
-                            .unwrap_or_default();
-                        let patch = parse_patch(&diff);
-                        let file = FileDiff {
-                            section,
-                            path: path.as_str(),
-                            file: patch.first(),
-                        };
-                        let html = ui::render_inline_diff(&options, &file);
-                        files.push(serde_json::json!({ "path": path, "html": html }));
-                    }
-                }
-                self.record_commands(std::mem::take(&mut git.commands));
-                let payload = serde_json::json!({
-                    "t": "inline-all",
-                    "sec": section.key(),
-                    "open": !all,
-                    "files": files,
-                });
-                host::post_view_message(VIEW, &payload.to_string())?;
+                // The page gets the new header and the diffs of the files.
+                self.push_state(ctx)?;
                 return Ok(());
             }
             "expand" => {
@@ -431,55 +672,30 @@ impl Merge {
                     return Ok(());
                 };
                 let key = (section, path.to_owned());
-                let open = match self.state.expanded.iter().position(|item| *item == key) {
+                match self.state.expanded.iter().position(|item| *item == key) {
                     Some(index) => {
                         self.state.expanded.remove(index);
-                        false
                     }
                     None => {
                         self.state.expanded.push(key);
-                        true
                     }
-                };
-                let mut html = String::new();
-                if open {
-                    let Some(project) = ctx.project() else {
-                        return Ok(());
-                    };
-                    let mut git = Git::new(&project);
-                    let diff = git
-                        .diff(path, section, self.state.hide_whitespace)
-                        .unwrap_or_default();
-                    let patch = parse_patch(&diff);
-                    let file = FileDiff {
-                        section,
-                        path,
-                        file: patch.first(),
-                    };
-                    let options = ui::DiffOptions {
-                        strings: i18n::strings(&host::locale()),
-                        word_wrap: self.state.word_wrap,
-                    };
-                    html = ui::render_inline_diff(&options, &file);
-                    self.record_commands(std::mem::take(&mut git.commands));
                 }
-                // Incremental update: the frame keeps its scroll and focus.
-                let payload = serde_json::json!({
-                    "t": "inline",
-                    "sec": section.key(),
-                    "path": path,
-                    "open": open,
-                    "html": html,
-                });
-                host::post_view_message(VIEW, &payload.to_string())?;
+                self.push_state(ctx)?;
                 return Ok(());
             }
             "hide-whitespace" => {
                 self.state.hide_whitespace = !self.state.hide_whitespace;
+                // The diffs are read again with the other whitespace.
+                self.state.diffs_dirty = true;
                 return Ok(());
             }
             "word-wrap" => {
                 self.state.word_wrap = !self.state.word_wrap;
+                // The page toggles the class itself, so the markup that was
+                // sent stays right and must not be sent again.
+                for (_, _, html) in self.state.sent.inlines.iter_mut() {
+                    *html = flip_word_wrap(html);
+                }
                 return Ok(());
             }
             "copy" => {
@@ -513,6 +729,8 @@ impl Merge {
         let last_command = git.commands.last().cloned();
         self.record_commands(std::mem::take(&mut git.commands));
         outcome?;
+        // The repository changed, so the diffs must be read again.
+        self.state.diffs_dirty = true;
         if action.id == "commit" {
             self.state.message.clear();
         }
@@ -549,6 +767,9 @@ impl Plugin for Merge {
             .iter()
             .any(|event| matches!(event, Event::VcsChanged(_)))
         {
+            // The repository changed outside the plugin, so the diffs must be
+            // read again.
+            self.state.diffs_dirty = true;
             // The state is sent to the page: the frame stays, so the view
             // updates in place instead of flashing.
             let _ = self.push_state(ctx);
@@ -597,11 +818,11 @@ impl Views for Merge {
                     Message::Text(text) => self.state.message = text,
                     Message::Tab { key } => {
                         self.state.active_tab = key;
-                        self.push_content(ctx)?;
+                        self.push_state(ctx)?;
                     }
                     Message::Select { section, path } => {
                         self.state.active_tab = format!("{}:{}", section.key(), path);
-                        self.push_content(ctx)?;
+                        self.push_state(ctx)?;
                     }
                     Message::Action(action) => {
                         self.state.message = action.message.clone();
@@ -652,6 +873,12 @@ mod tests {
     );
 
     fn install_git_mock() -> MockHost {
+        install_git_mock_with(PATCH)
+    }
+
+    /// A mock host whose `git diff` returns the given patch.
+    fn install_git_mock_with(diff: &str) -> MockHost {
+        let diff = diff.to_owned();
         let host = MockHost::install().with_capabilities(&[
             "project.read",
             "vcs.read",
@@ -659,14 +886,14 @@ mod tests {
             "process:git",
             "clipboard",
         ]);
-        host.on_process("git", |args, _| {
+        host.on_process("git", move |args, _| {
             let output = match args.first().map(String::as_str) {
-                Some("status") => " M README.md\0M  lib.rs\0",
-                Some("rev-parse") => "master\n",
-                Some("for-each-ref") => "main\nmaster\n",
-                Some("var") => "fanjx <f@example.com> 1700000000 +0000\n",
-                Some("diff") => PATCH,
-                _ => "",
+                Some("status") => " M README.md\0M  lib.rs\0".to_owned(),
+                Some("rev-parse") => "master\n".to_owned(),
+                Some("for-each-ref") => "main\nmaster\n".to_owned(),
+                Some("var") => "fanjx <f@example.com> 1700000000 +0000\n".to_owned(),
+                Some("diff") => diff.clone(),
+                _ => String::new(),
             };
             Ok(ProcessOutput {
                 status: Some(0),
@@ -686,16 +913,40 @@ mod tests {
 
     /// The last message the plugin posted to the view.
     fn last_message(host: &MockHost, kind: &str) -> serde_json::Value {
+        messages(host, kind)
+            .pop()
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Every message of a kind the plugin posted to the view.
+    fn messages(host: &MockHost, kind: &str) -> Vec<serde_json::Value> {
         let needle = format!("\"t\":\"{kind}\"");
-        let text = host
-            .view_messages()
+        host.view_messages()
             .into_iter()
             .filter(|(view, _)| view == VIEW)
             .map(|(_, text)| text)
             .filter(|text| text.contains(&needle))
-            .next_back()
-            .unwrap_or_default();
-        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+            .map(|text| serde_json::from_str(&text).unwrap())
+            .collect()
+    }
+
+    /// The raw text of every message of a kind the plugin posted.
+    fn message_texts(host: &MockHost, kind: &str) -> Vec<String> {
+        let needle = format!("\"t\":\"{kind}\"");
+        host.view_messages()
+            .into_iter()
+            .filter(|(view, _)| view == VIEW)
+            .map(|(_, text)| text)
+            .filter(|text| text.contains(&needle))
+            .collect()
+    }
+
+    /// How often `git diff` ran.
+    fn diff_runs(host: &MockHost) -> usize {
+        host.process_runs()
+            .iter()
+            .filter(|run| run.args.first().map(String::as_str) == Some("diff"))
+            .count()
     }
 
     fn action(raw: &str) -> ViewEvent {
@@ -730,7 +981,6 @@ mod tests {
             "commit",
             "cursor",
             "status",
-            "content",
             "cmdlog",
             "author",
             "message",
@@ -747,8 +997,12 @@ mod tests {
                 .unwrap()
                 .contains("git status --porcelain=v1")
         );
+        // The content region comes in its own messages, so a click does not
+        // rebuild the page.
+        let summary = last_message(&host, "summary");
+        assert!(summary["html"].as_str().is_some());
         assert!(
-            !state["content"].as_str().unwrap().contains("stage-hunk"),
+            messages(&host, "chunk").is_empty(),
             "no inline diff until expanded"
         );
     }
@@ -821,7 +1075,12 @@ mod tests {
             vec![(Section::Working, "README.md".to_owned())]
         );
         let inline = last_message(&host, "inline");
-        let html = inline["html"].as_str().unwrap();
+        assert_eq!(inline["path"].as_str(), Some("README.md"));
+        assert_eq!(inline["open"].as_bool(), Some(true));
+        let html: String = messages(&host, "chunk")
+            .iter()
+            .map(|chunk| chunk["html"].as_str().unwrap_or_default().to_owned())
+            .collect();
         assert!(html.contains("data-act=\"stage-hunk\""));
         assert!(html.contains("data-act=\"stage-lines\""));
         assert!(html.contains("class=\"dl add\""));
@@ -898,8 +1157,12 @@ mod tests {
         assert_eq!(host.revealed_views(), vec![VIEW]);
         plugin.run_command("refresh", &ctx, None).unwrap();
         assert!(
-            last_message(&host, "state")["content"].is_string(),
+            last_message(&host, "state")["tab"].is_string(),
             "the refresh sends the state to the page"
+        );
+        assert!(
+            last_message(&host, "summary")["html"].is_string(),
+            "the refresh sends the content to the page"
         );
     }
 
@@ -939,11 +1202,17 @@ mod tests {
             .unwrap();
         let tab = last_message(&host, "tab");
         assert_eq!(tab["key"].as_str(), Some("wd:README.md"));
-        let content = tab["content"].as_str().unwrap();
-        assert!(!content.contains("Working Directory"));
-        assert!(!content.contains("Staged Files"));
-        assert!(content.contains("data-act=\"stage-hunk\""));
-        assert!(content.contains("README.md"));
+        let row = tab["row"].as_str().unwrap();
+        assert!(!row.contains("Working Directory"));
+        assert!(!row.contains("Staged Files"));
+        assert!(!row.contains("data-act=\"toggle-all\""));
+        assert!(row.contains("README.md"));
+        // The diff of the file comes in its own messages.
+        let html: String = messages(&host, "chunk")
+            .iter()
+            .map(|chunk| chunk["html"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert!(html.contains("data-act=\"stage-hunk\""));
     }
 
     #[test]
@@ -962,9 +1231,15 @@ mod tests {
             plugin.state.expanded,
             vec![(Section::Working, "README.md".to_owned())]
         );
-        assert!(host.view_messages().iter().any(|(view, text)| {
-            view.as_str() == VIEW && text.contains("inline-all") && text.contains("\"open\":true")
-        }));
+        let inline = last_message(&host, "inline");
+        assert_eq!(inline["open"].as_bool(), Some(true));
+        assert!(
+            messages(&host, "chunk").iter().any(|chunk| chunk["html"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stage-hunk")),
+            "the diff of every file of the group is sent"
+        );
         plugin
             .handle(
                 VIEW,
@@ -973,6 +1248,125 @@ mod tests {
             )
             .unwrap();
         assert!(plugin.state.expanded.is_empty());
+    }
+
+    #[test]
+    fn a_big_diff_is_split_over_several_messages() {
+        let mut diff = String::from("@@ -1 +1 @@\n");
+        for line in 0..60_000 {
+            diff.push_str(&format!("+line {line} of a very long file\n"));
+        }
+        let host = install_git_mock_with(&diff);
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"expand","sec":"wd","path":"README.md","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let chunks = message_texts(&host, "chunk");
+        assert!(chunks.len() > 1, "the diff is split over several messages");
+        for text in &chunks {
+            assert!(
+                text.len() < 8 << 20,
+                "every message fits the size the IDE allows"
+            );
+        }
+        let html: String = messages(&host, "chunk")
+            .iter()
+            .map(|chunk| chunk["html"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert!(html.contains("59999"), "the whole diff is sent");
+    }
+
+    #[test]
+    fn a_click_does_not_send_the_diff_again() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"expand","sec":"wd","path":"README.md","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let before = messages(&host, "chunk").len();
+        assert!(before > 0, "the diff was sent");
+        plugin.run_command("refresh", &ctx, None).unwrap();
+        assert_eq!(
+            messages(&host, "chunk").len(),
+            before,
+            "a diff that did not change is not sent again"
+        );
+    }
+
+    #[test]
+    fn a_click_does_not_read_the_diff_again() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"expand","sec":"wd","path":"README.md","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let before = diff_runs(&host);
+        plugin.run_command("refresh", &ctx, None).unwrap();
+        assert_eq!(
+            diff_runs(&host),
+            before,
+            "the diff of a file that did not change is not read again"
+        );
+    }
+
+    #[test]
+    fn the_word_wrap_toggle_does_not_send_the_diff_again() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"expand","sec":"wd","path":"README.md","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let before = messages(&host, "chunk").len();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"word-wrap","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        plugin.run_command("refresh", &ctx, None).unwrap();
+        assert_eq!(
+            messages(&host, "chunk").len(),
+            before,
+            "the page toggles the class itself, so the diff is not sent again"
+        );
+    }
+
+    #[test]
+    fn a_collapsed_file_gets_its_diff_again() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        let expand = r#"{"t":"act","id":"expand","sec":"wd","path":"README.md","msg":""}"#;
+        plugin.handle(VIEW, action(expand), &ctx).unwrap();
+        let first = messages(&host, "chunk").len();
+        assert!(first > 0, "the diff was sent");
+        plugin.handle(VIEW, action(expand), &ctx).unwrap();
+        plugin.handle(VIEW, action(expand), &ctx).unwrap();
+        assert!(
+            messages(&host, "chunk").len() > first,
+            "the diff of a file that was opened again is sent again"
+        );
     }
 
     #[test]

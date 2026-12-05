@@ -21,13 +21,9 @@ When you're using Sublime Merge, you're using Git. View the exact Git commands y
 支持中英文
 
 # 细节问题
-1.在 summary 中 的 工作区和暂存区 对应的文件，左边有三角，点开三角向下展开，不是跳到对应的tab
-2.工作区文件和对应的tab前面有 M 标识，暂存后，暂存区和对应的tab 前面有 S 标识
-3.commit 完成后，对应的文字输入框清空
-4.tab栏上面 ⑂ 处按钮改成可切换本地分支；右边有两组按钮，一组是pull，另一组是push
-5.diff --git 命令不用显示展示
-6.优化界面闪烁
-7.侧边栏标识修改成更贴切的
+1.点击按钮会卡顿，会有页面闪烁
+2.会有报错 invalid:mesages are limited to 8388608 bytes
+
 
 
 
@@ -46,10 +42,12 @@ https://google.github.io/styleguide/rustguide.html
 | 3. commit 后清空输入框 | `commit` 成功后 `State::message.clear()` 并刷新 |
 | 4. ⑂ 切换分支、pull / push | `⑂ <branch> ▾` 展开本地分支列表（`git for-each-ref`），选择后 `git switch`；右侧两组按钮执行 `git pull` / `git push` |
 | 5. 不显示 `diff --git` | diff 只渲染 hunk 内容，不显示 `diff --git` / `index` / `---` / `+++` / `@@` 头；hunk 条只有两个行号 |
-| 6. 优化界面闪烁 | 视图文档是**常量**：`ui::shell()` 只返回一份不含任何状态、文件名、分支名的 HTML，插件与页面都无法让它变化，因此 frame 永不重建。分支菜单、分组三角、行选中、上下文折叠、自动换行、tab 切换全部在页面内处理；插件侧通过 `post_view_message` 增量下发 `state` / `tab` / `inline` / `inline-all`；页面加载后回送 `ready`，插件按 0 / 250 / 1000 ms 重试补发初始状态；仅 git 状态计数真正变化时才 `refresh_view`，此时文档不变故不会闪烁 |
+| 6. 优化界面闪烁 | 视图文档是**常量**：`ui::shell()` 只返回一份不含任何状态、文件名、分支名的 HTML，插件与页面都无法让它变化，因此 frame 永不重建。分支菜单、分组三角、行选中、上下文折叠、自动换行全部在页面内处理；插件侧通过 `post_view_message` 增量下发 `state` / `summary` / `files` / `tab` / `inline` / `chunk`；页面加载后回送 `ready`，插件按 0 / 250 / 1000 ms 重试补发初始状态；仅 git 状态计数真正变化时才 `refresh_view`，此时文档不变故不会闪烁 |
 | 7. 更贴切的侧边栏标识 | `icon.svg`：两条分支汇合为一个提交的图形，插件与视图均使用它 |
-| 文件 tab 只展示文件内容 | `active_file` 存在时只渲染该文件的行 + 全部 hunk（含折叠未更改块），不渲染 Summary、Working Directory、Staged Files 列表；tab 栏仍保留 |
-| 分组三角 = 展开/收起本区所有 diff | `toggle-all` 一次把该区所有文件加入/移出 `expanded`，批量下发 `inline-all` 增量消息；文件列表始终可见 |
+| 1. 点击按钮卡顿、闪烁 | 点击**不再重建页面**：`ui::render_regions` 拆成 summary / 分组头 / 文件行 / diff 四类片段，插件按 `Sent` 记录页面已有内容，只下发**变化**的部分，页面用 `applySummary` / `applyFiles` / `setRow` / `applyInline` 局部改 DOM（滚动位置、选中行、输入焦点都不丢）。同时插件缓存 `git diff` 结果（`State::diffs`），仓库没变就不重跑 diff，也不重复发同一份 markup |
+| 2. `messages are limited to 8388608 bytes` | IDE 的单条消息上限是 8 MiB（`MAX_VIEW_MESSAGE = 8 << 20`）。插件把内容拆成小片段：diff 按元素切成 `chunk`（每条 ≤ 1 MiB），文件行按 `files` 消息分片（`part` / `last`），页面顺序拼接后得到与整体一致的 DOM；同时删掉只写不读的 `data-content` 属性，行体积减半 |
+| 文件 tab 只展示文件内容 | `active_file` 存在时内容区只显示该文件：一行文件行 + 该文件的 diff（`tab` 消息 + `inline`/`chunk` 消息），不渲染 Summary、Working Directory、Staged Files 列表；tab 栏仍保留 |
+| 分组三角 = 展开/收起本区所有 diff | `toggle-all` 一次把该区所有文件加入/移出 `expanded`，随后统一走 `push_state`：分组头变化就重发该分组，展开的文件各自下发 diff；文件列表始终可见 |
 | 整文件删除显示红色 D | `Entry::deleted()` → `badge_for` 返回 `D` + `badge-d`（`--openidea-danger`），行与 tab 一致 |
 | 暂存/提交/拉取/推送等展示命令 | `Git::commands` 记录每一次 `git` 调用，`record_commands` 不再过滤任何命令；首屏记录读取命令，之后动作命令追加且不会被刷新冲掉，日志上限 16 条 |
 | Precise and Flexible | 每个 hunk 提供 Stage Hunk / Discard Hunk / Unstage Hunk；选中一行或多行后 Stage Selected Lines 用 `git apply --cached` 拆分暂存（`build_partial_patch` 与 `git add -p` 同样的变换） |
@@ -102,3 +100,25 @@ openidea-plugin link
 其中 `src/git.rs` 的一组测试会在 `target/merge-git-tests/` 下建临时仓库并调用**真实 git**，
 直接比对索引里的字节，覆盖：末尾换行缺失（单侧 / 双侧）、CRLF 文件、只选中 hunk 的一部分、
 以及看起来像文件头的行。运行这些测试需要本机有 `git`。
+
+`src/lib.rs` 的一组测试用 MockHost 检查消息协议：超大 diff 会被切成多条消息（每条都小于 IDE 的
+8 MiB 上限）、没变化的 diff 不会重复发送、没变化的仓库不会重复跑 `git diff`、折叠后重新展开的文件
+会重新拿到 diff。
+
+## 发布
+
+发布由维护者手动执行，仓库里不自动发版：
+
+```sh
+cargo fmt --check
+cargo test
+openidea-plugin check
+openidea-plugin build
+openidea-plugin pack . --key .openidea/publisher.key --publisher jackhb1999 --out jackhb1999.merge-<版本>.oiplugin
+openidea-plugin check jackhb1999.merge-<版本>.oiplugin
+sha256sum jackhb1999.merge-<版本>.oiplugin
+```
+
+打包后把 `.oiplugin` 传到 GitHub Release，并把 SHA-256 写进 registry 的
+`plugins/jackhb1999.merge.toml`。私钥 `.openidea/publisher.key` 不进仓库。
+

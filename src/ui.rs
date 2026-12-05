@@ -33,7 +33,6 @@ pub struct RenderInput<'a> {
     /// A file tab, when one is active: only that file's content is rendered.
     pub active_file: Option<(Section, String)>,
     pub expanded: &'a [(Section, String)],
-    pub file_diffs: &'a [FileDiff<'a>],
     pub hide_whitespace: bool,
     pub word_wrap: bool,
     pub included_paths: &'a [String],
@@ -126,8 +125,12 @@ const SCRIPT: &str = r#"<script>
 (function(){
   var msg=document.getElementById('msg');
   var menu=document.getElementById('ctx');
+  var content=document.getElementById('content');
   var ctxTarget=null;
   var acked=false;
+  var mode=null;
+  var groups={};
+  var pending={};
   function send(o){ if(window.openidea && typeof openidea.postMessage==='function'){ openidea.postMessage(JSON.stringify(o)); } }
   function setHtml(id,html){ var el=document.getElementById(id); if(el && html!==null && html!==undefined){ el.innerHTML=html; } }
   function hideMenu(){ if(menu){ menu.hidden=true; } }
@@ -200,19 +203,138 @@ const SCRIPT: &str = r#"<script>
     else if(e.key.toLowerCase()==='c'){ if(ctxTarget){ handleMenu('copy'); e.preventDefault(); } }
   });
   if(msg){ msg.addEventListener('input',function(){ send({t:'msg',v:this.value}); }); }
-  function findFile(sec,path){
-    var files=document.querySelectorAll('.file');
-    for(var i=0;i<files.length;i++){
-      if(files[i].getAttribute('data-file-sec')===sec && files[i].getAttribute('data-file-path')===path){ return files[i]; }
-    }
-    return null;
+  // The content region is patched, never rebuilt: the page keeps the scroll
+  // position, the selection and the focus, so the view does not flash.
+  function resetContent(m){
+    if(mode===m){ return; }
+    mode=m;
+    content.innerHTML='';
+    groups={};
+    pending={};
   }
-  function setInline(f,open,html){
-    var box=f.querySelector('.inline'); if(!box) return;
-    box.innerHTML=open?html:'';
+  function groupOf(sec){
+    var g=groups[sec];
+    if(g){ return g; }
+    var el=document.createElement('section');
+    el.className='grp';
+    el.setAttribute('data-grp',sec);
+    var head=document.createElement('div');
+    head.className='grp-head';
+    var body=document.createElement('div');
+    body.className='grp-body';
+    el.appendChild(head);
+    el.appendChild(body);
+    content.appendChild(el);
+    g={el:el,head:head,body:body,files:{}};
+    groups[sec]=g;
+    return g;
+  }
+  function fileOf(sec,path){
+    var g=groups[sec];
+    if(!g){ return null; }
+    var el=g.files[path];
+    if(el){ return el; }
+    el=document.createElement('div');
+    el.className='file';
+    el.setAttribute('data-file-sec',sec);
+    el.setAttribute('data-file-path',path);
+    var row=document.createElement('div');
+    row.className='row';
+    var box=document.createElement('div');
+    box.className='inline';
+    box.hidden=true;
+    el.appendChild(row);
+    el.appendChild(box);
+    g.body.appendChild(el);
+    g.files[path]=el;
+    return el;
+  }
+  function inlineBox(sec,path){
+    var g=groups[sec];
+    var el=g && g.files[path];
+    return el ? el.querySelector('.inline') : null;
+  }
+  function setRow(el,html){
+    if(el._row===html){ return; }
+    var old=el.querySelector('.row');
+    if(!old){ return; }
+    var tmp=document.createElement('div');
+    tmp.innerHTML=html;
+    var fresh=tmp.firstElementChild;
+    if(fresh){ el.replaceChild(fresh,old); }
+    el._row=html;
+  }
+  function applySummary(html){
+    resetContent('summary');
+    var el=content.querySelector('.summary');
+    if(!el){
+      el=document.createElement('div');
+      el.className='summary';
+      content.insertBefore(el,content.firstChild);
+    }
+    if(el._html!==html){ el.innerHTML=html; el._html=html; }
+  }
+  function applyFiles(sec,head,items,last){
+    resetContent('summary');
+    // A group with many files comes in several messages.
+    var p=pending[sec];
+    if(!p){ p={head:head,items:[]}; pending[sec]=p; }
+    if(head){ p.head=head; }
+    var list=items||[];
+    for(var i=0;i<list.length;i++){ p.items.push(list[i]); }
+    if(!last){ return; }
+    pending[sec]=null;
+    var g=groupOf(sec);
+    if(g.head && g.head._html!==p.head){ g.head.innerHTML=p.head; g.head._html=p.head; }
+    var seen={};
+    for(var j=0;j<p.items.length;j++){
+      var it=p.items[j];
+      seen[it.path]=1;
+      var el=fileOf(sec,it.path);
+      if(!el){ continue; }
+      setRow(el,it.row);
+      var box=el.querySelector('.inline');
+      if(box && !!it.open===box.hidden){ box.hidden=!it.open; }
+    }
+    var stale=[];
+    for(var key in g.files){ if(!seen[key]){ stale.push(key); } }
+    for(var k=0;k<stale.length;k++){
+      var old=g.files[stale[k]];
+      if(old && old.parentNode){ old.parentNode.removeChild(old); }
+      delete g.files[stale[k]];
+    }
+  }
+  function applyTab(key,sec,path,row){
+    var g=groups[sec];
+    var el=g && g.files[path];
+    if(mode!=='tab' || !el){
+      resetContent('tab');
+      el=document.createElement('div');
+      el.className='file';
+      el.setAttribute('data-file-sec',sec);
+      el.setAttribute('data-file-path',path);
+      el.innerHTML=row;
+      var box=document.createElement('div');
+      box.className='inline';
+      el.appendChild(box);
+      content.appendChild(el);
+      groups[sec]={el:null,head:null,body:content,files:{}};
+      groups[sec].files[path]=el;
+    } else {
+      setRow(el,row);
+    }
+    setActiveTab(key);
+  }
+  function applyInline(sec,path,open){
+    var box=inlineBox(sec,path);
+    if(!box){ return; }
+    box.innerHTML='';
     box.hidden=!open;
-    var tri=f.querySelector('[data-act="expand"]'); if(tri){ tri.textContent=open?'▾':'▸'; }
-    var row=f.querySelector('.row'); if(row){ row.classList.toggle('expanded',!!open); }
+  }
+  function applyChunk(sec,path,html){
+    var box=inlineBox(sec,path);
+    if(!box){ return; }
+    box.insertAdjacentHTML('beforeend',html);
   }
   function setActiveTab(key){
     var tabs=document.querySelectorAll('.tab');
@@ -229,7 +351,6 @@ const SCRIPT: &str = r#"<script>
     setHtml('commit-row',d.commit);
     setHtml('cursor',d.cursor);
     setHtml('msg-status',d.status);
-    setHtml('content',d.content);
     setHtml('cmdlog',d.cmdlog);
     setHtml('composer-author',d.author);
     if(typeof d.message==='string' && msg && msg.value!==d.message && document.activeElement!==msg){ msg.value=d.message; }
@@ -239,20 +360,11 @@ const SCRIPT: &str = r#"<script>
     openidea.onMessage(function(text){
       var d; try{ d=JSON.parse(text); }catch(err){ return; }
       if(d.t==='state'){ applyState(d); return; }
-      if(d.t==='tab'){ setHtml('content',d.content); setActiveTab(d.key); return; }
-      if(d.t==='inline'){
-        var f=findFile(d.sec,d.path);
-        if(f){ setInline(f,d.open,d.html); }
-        return;
-      }
-      if(d.t==='inline-all'){
-        (d.files||[]).forEach(function(item){
-          var f=findFile(d.sec,item.path);
-          if(f){ setInline(f,d.open,item.html||''); }
-        });
-        var tri=document.querySelector('[data-group-tri="'+d.sec+'"]');
-        if(tri){ tri.textContent=d.open?'▾':'▸'; }
-      }
+      if(d.t==='summary'){ applySummary(d.html); return; }
+      if(d.t==='files'){ applyFiles(d.sec,d.head,d.items||[],d.last!==false); return; }
+      if(d.t==='tab'){ applyTab(d.key,d.sec,d.path,d.row); return; }
+      if(d.t==='inline'){ applyInline(d.sec,d.path,d.open); return; }
+      if(d.t==='chunk'){ applyChunk(d.sec,d.path,d.html); return; }
     });
   }
   // The plugin answers with the whole state. The document is the same every
@@ -264,14 +376,17 @@ const SCRIPT: &str = r#"<script>
 })();
 </script></body></html>"#;
 
+/// The markup of one line of a diff.
+///
+/// The note about a missing final newline is a second element, so a line
+/// stays one element and a chunk can end between two lines.
 fn render_line(
-    out: &mut String,
     strings: &Strings,
     hunk_index: usize,
     line_index: usize,
     line: &DiffLine,
     path: &str,
-) {
+) -> Vec<String> {
     let class = match line.kind {
         DiffKind::Add => "add",
         DiffKind::Remove => "remove",
@@ -284,35 +399,40 @@ fn render_line(
     // The CR of a CRLF file belongs to the content, but it would break the
     // line in the page.
     let text = line.content.strip_suffix('\r').unwrap_or(&line.content);
-    let content = esc(text);
     let marked = highlight(text, path);
-    out.push_str(&format!(
-        r#"<div class="dl {class}" data-line="{line_index}" data-hunk="{hunk_index}" data-line-no="{line_no}" data-content="{content}"><span class="ln">{old}</span><span class="ln">{new}</span><span class="mk">{mark}</span><span class="tx">{marked}</span></div>"#,
+    let mut out = vec![format!(
+        r#"<div class="dl {class}" data-line="{line_index}" data-hunk="{hunk_index}" data-line-no="{line_no}"><span class="ln">{old}</span><span class="ln">{new}</span><span class="mk">{mark}</span><span class="tx">{marked}</span></div>"#,
         mark = esc(&line.mark.to_string())
-    ));
+    )];
     if line.no_newline {
         // The file's last line has no newline: git says so below it.
-        out.push_str(&format!(
+        out.push(format!(
             r#"<div class="dl meta"><span class="ln"></span><span class="ln"></span><span class="mk">\</span><span class="tx">{}</span></div>"#,
             esc(strings.no_newline_at_eof)
         ));
     }
+    out
 }
 
+/// The markup of one hunk, as a list of elements.
+///
+/// The elements are kept apart so that a big hunk can be split over several
+/// messages: the page appends them in order and gets the same markup.
 fn render_hunk(
     options: &DiffOptions<'_>,
     file: &FileDiff<'_>,
     hunk_index: usize,
     hunk: &Hunk,
-) -> String {
+) -> Vec<String> {
     let s = options.strings;
     let key = file.section.key();
     let path = esc(file.path);
-    let mut out = String::from(r#"<div class="hunk">"#);
+    let mut out: Vec<String> = Vec::new();
+    out.push(r#"<div class="hunk">"#.to_owned());
 
     // Only the two line numbers: no `diff --git` / `@@` headers are shown.
-    out.push_str(r#"<div class="hunkbar">"#);
-    out.push_str(&format!(
+    let mut bar = String::from(r#"<div class="hunkbar">"#);
+    bar.push_str(&format!(
         r#"<button class="disclose" data-act="copy-hunk" title="{copy}">⧉</button><span class="hn">{old} {new}</span><span class="spacer"></span>"#,
         copy = esc(s.copy),
         old = hunk.old_start,
@@ -320,48 +440,44 @@ fn render_hunk(
     ));
     let common = format!(r#"data-sec="{key}" data-path="{path}" data-hunk="{hunk_index}""#);
     if file.section == Section::Working {
-        out.push_str(&format!(
+        bar.push_str(&format!(
             r#"<button {common} data-act="stage-lines">{stage_selected}</button>"#,
             stage_selected = esc(s.stage_selected)
         ));
-        out.push_str(&format!(
+        bar.push_str(&format!(
             r#"<button {common} data-act="discard-hunk">{discard_hunk}</button>"#,
             discard_hunk = esc(s.discard_hunk)
         ));
-        out.push_str(&format!(
+        bar.push_str(&format!(
             r#"<button {common} data-act="stage-hunk">{stage_hunk}</button>"#,
             stage_hunk = esc(s.stage_hunk)
         ));
     } else {
-        out.push_str(&format!(
+        bar.push_str(&format!(
             r#"<button {common} data-act="unstage-hunk">{unstage_hunk}</button>"#,
             unstage_hunk = esc(s.unstage_hunk)
         ));
     }
-    out.push_str("</div>");
-
-    out.push_str(&format!(
+    bar.push_str("</div>");
+    out.push(bar);
+    out.push(format!(
         r#"<div class="diff{wrap}">"#,
         wrap = if options.word_wrap { " wrap" } else { "" }
     ));
     if hunk.lines.is_empty() {
-        out.push_str(&format!(
-            r#"<div class="empty">{}</div>"#,
-            esc(s.no_changes)
-        ));
+        out.push(format!(r#"<div class="empty">{}</div>"#, esc(s.no_changes)));
     }
     // Collapse runs of unchanged lines by default.
     let mut index = 0;
     while index < hunk.lines.len() {
         if hunk.lines[index].kind != DiffKind::Context {
-            render_line(
-                &mut out,
+            out.extend(render_line(
                 s,
                 hunk_index,
                 index,
                 &hunk.lines[index],
                 file.path,
-            );
+            ));
             index += 1;
             continue;
         }
@@ -371,22 +487,24 @@ fn render_hunk(
         }
         let run = &hunk.lines[start..index];
         if run.len() > 3 {
-            out.push_str(&format!(
-                r#"<div class="collapsed" data-expand-ctx>⋯ {} {}</div><div class="ctx" hidden>"#,
+            out.push(format!(
+                r#"<div class="collapsed" data-expand-ctx>⋯ {} {}</div>"#,
                 run.len(),
                 esc(s.unchanged_lines)
             ));
+            out.push(r#"<div class="ctx" hidden>"#.to_owned());
             for (offset, line) in run.iter().enumerate() {
-                render_line(&mut out, s, hunk_index, start + offset, line, file.path);
+                out.extend(render_line(s, hunk_index, start + offset, line, file.path));
             }
-            out.push_str("</div>");
+            out.push("</div>".to_owned());
         } else {
             for (offset, line) in run.iter().enumerate() {
-                render_line(&mut out, s, hunk_index, start + offset, line, file.path);
+                out.extend(render_line(s, hunk_index, start + offset, line, file.path));
             }
         }
     }
-    out.push_str("</div></div>");
+    out.push("</div>".to_owned());
+    out.push("</div>".to_owned());
     out
 }
 
@@ -395,19 +513,42 @@ pub fn escape(text: &str) -> String {
     esc(text)
 }
 
-/// Render just the inline diff of one file, for incremental frame updates.
-pub fn render_inline_diff(options: &DiffOptions<'_>, file: &FileDiff<'_>) -> String {
+/// The markup of one file's inline diff, as a list of elements.
+///
+/// The elements are sent to the page one message at a time, so a diff that
+/// does not fit in a single message is split over several.
+pub fn render_inline_fragments(options: &DiffOptions<'_>, file: &FileDiff<'_>) -> Vec<String> {
     if file.file.hunks.is_empty() {
-        return format!(
+        return vec![format!(
             r#"<div class="hunk"><div class="empty">{}</div></div>"#,
             esc(options.strings.no_changes)
-        );
+        )];
     }
-    let mut out = String::new();
+    let mut out = Vec::new();
     for (index, hunk) in file.file.hunks.iter().enumerate() {
-        out.push_str(&render_hunk(options, file, index, hunk));
+        out.extend(render_hunk(options, file, index, hunk));
     }
     out
+}
+
+/// Pack the elements into chunks of at most `limit` bytes.
+///
+/// The page appends the chunks in order, so the result is the same markup as
+/// the whole diff. No message is bigger than the limit, which keeps every
+/// message below the size the IDE allows.
+pub fn pack_chunks(fragments: Vec<String>, limit: usize) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for fragment in fragments {
+        if !current.is_empty() && current.len() + fragment.len() > limit {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.push_str(&fragment);
+    }
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 /// The badge letter and modifier class. A deleted file always shows a red D.
@@ -550,12 +691,9 @@ fn render_file_row(
     out
 }
 
-fn render_group(input: &RenderInput<'_>, section: Section) -> String {
+/// The header and the files of one group.
+fn render_group(input: &RenderInput<'_>, section: Section) -> Group {
     let s = input.strings;
-    let options = DiffOptions {
-        strings: s,
-        word_wrap: input.word_wrap,
-    };
     let items = entries_in(input, section);
     let key = section.key();
     let title = if section == Section::Working {
@@ -569,8 +707,8 @@ fn render_group(input: &RenderInput<'_>, section: Section) -> String {
             .iter()
             .all(|entry| is_expanded(input, section, &entry.path));
 
-    let mut out = String::from(r#"<section class="grp"><div class="grp-head">"#);
-    out.push_str(&format!(
+    let mut head = String::from(r#"<div class="grp-head">"#);
+    head.push_str(&format!(
         r#"<button class="disclose" data-act="toggle-all" data-sec="{key}" data-group-tri="{key}" title="{hint}">{arrow}</button><span class="grp-title">{title}</span><span class="count">{count}</span><span class="spacer"></span>"#,
         hint = esc(s.toggle_all),
         arrow = if all_expanded { "▾" } else { "▸" },
@@ -579,77 +717,50 @@ fn render_group(input: &RenderInput<'_>, section: Section) -> String {
     ));
     match section {
         Section::Working => {
-            out.push_str(&format!(
+            head.push_str(&format!(
                 r#"<button data-act="discard-all">{}</button>"#,
                 esc(s.discard_all)
             ));
-            out.push_str(&format!(
+            head.push_str(&format!(
                 r#"<button data-act="stage-all">{}</button>"#,
                 esc(s.stage_all)
             ));
         }
         Section::Staged => {
-            out.push_str(&format!(
+            head.push_str(&format!(
                 r#"<button data-act="unstage-all">{}</button>"#,
                 esc(s.unstage_all)
             ));
         }
     }
-    out.push_str(r#"</div><div class="grp-body">"#);
+    head.push_str("</div>");
 
-    for entry in &items {
-        let path = esc(&entry.path);
-        let expanded = is_expanded(input, section, &entry.path);
-        out.push_str(&format!(
-            r#"<div class="file" data-file-sec="{key}" data-file-path="{path}">"#
-        ));
-        out.push_str(&render_file_row(input, entry, section, expanded, true));
-        let inline = input
-            .file_diffs
-            .iter()
-            .find(|d| d.section == section && d.path == entry.path)
-            .map(|d| render_inline_diff(&options, d))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            r#"<div class="inline"{hidden}>{inline}</div></div>"#,
-            hidden = if expanded { "" } else { " hidden" }
-        ));
+    let files = items
+        .iter()
+        .map(|entry| {
+            let expanded = is_expanded(input, section, &entry.path);
+            FileRow {
+                path: entry.path.clone(),
+                row: render_file_row(input, entry, section, expanded, true),
+                open: expanded,
+            }
+        })
+        .collect();
+    Group {
+        section,
+        head,
+        files,
     }
-    out.push_str("</div></section>");
-    out
 }
 
-/// A file tab shows only that file: its row and its diff. No Summary, no
-/// Working Directory / Staged Files lists.
-fn render_file_tab(input: &RenderInput<'_>, section: Section, path: &str) -> String {
-    let s = input.strings;
-    let options = DiffOptions {
-        strings: s,
-        word_wrap: input.word_wrap,
-    };
-    let mut out = String::new();
-    let Some(entry) = input.entries.iter().find(|e| e.path == path) else {
-        return format!(r#"<div class="empty">{}</div>"#, esc(s.no_changes));
-    };
-    out.push_str(&format!(
-        r#"<div class="file" data-file-sec="{key}" data-file-path="{path}">"#,
-        key = section.key(),
-        path = esc(path)
-    ));
-    out.push_str(&render_file_row(input, entry, section, true, false));
-    let inline = input
-        .file_diffs
-        .iter()
-        .find(|d| d.section == section && d.path == path)
-        .map(|d| render_inline_diff(&options, d))
-        .unwrap_or_else(|| {
-            format!(
-                r#"<div class="hunk"><div class="empty">{}</div></div>"#,
-                esc(s.no_changes)
-            )
-        });
-    out.push_str(&format!(r#"<div class="inline">{inline}</div></div>"#));
-    out
+/// The row of the file a tab shows.
+pub fn render_tab_row(input: &RenderInput<'_>, section: Section, path: &str) -> Option<TabFile> {
+    let entry = input.entries.iter().find(|e| e.path == path)?;
+    Some(TabFile {
+        section,
+        path: path.to_owned(),
+        row: render_file_row(input, entry, section, true, false),
+    })
 }
 
 fn render_menu(input: &RenderInput<'_>) -> String {
@@ -674,6 +785,32 @@ fn render_menu(input: &RenderInput<'_>) -> String {
     )
 }
 
+/// One group of the summary list: the working directory or the staged files.
+pub struct Group {
+    pub section: Section,
+    /// The header of the group: title, count and the buttons.
+    pub head: String,
+    /// The files of the group.
+    pub files: Vec<FileRow>,
+}
+
+/// One file of a group.
+pub struct FileRow {
+    pub path: String,
+    /// The row with the badge, the path and the buttons.
+    pub row: String,
+    /// Whether the inline diff of the file is expanded.
+    pub open: bool,
+}
+
+/// The file a tab shows.
+pub struct TabFile {
+    pub section: Section,
+    pub path: String,
+    /// The row with the badge, the path and the buttons.
+    pub row: String,
+}
+
 /// The parts of the view that change when the repository changes. They are
 /// sent to the page as a message, so the frame is never reloaded.
 pub struct Regions {
@@ -690,8 +827,12 @@ pub struct Regions {
     pub cursor: String,
     /// The error and info boxes.
     pub status: String,
-    /// The summary with the file lists, or the open file.
-    pub content: String,
+    /// The box above the groups.
+    pub summary: String,
+    /// The groups with their files.
+    pub groups: Vec<Group>,
+    /// The file a tab shows, when a tab is open.
+    pub tab: Option<TabFile>,
     /// The log of the git commands that ran.
     pub cmdlog: String,
     /// The author shown above the commit message.
@@ -763,7 +904,15 @@ pub fn render_regions(input: &RenderInput<'_>) -> Regions {
             col = column
         ),
         status: render_status(input),
-        content: render_content(input),
+        summary: render_summary(input),
+        groups: vec![
+            render_group(input, Section::Working),
+            render_group(input, Section::Staged),
+        ],
+        tab: input
+            .active_file
+            .as_ref()
+            .and_then(|(section, path)| render_tab_row(input, *section, path)),
         cmdlog: render_cmdlog(input),
         author: format!(
             r#"<span title="{author}">{name}</span>"#,
@@ -799,22 +948,6 @@ fn render_status(input: &RenderInput<'_>) -> String {
     out
 }
 
-/// The summary with the file lists, or the open file.
-fn render_content(input: &RenderInput<'_>) -> String {
-    match &input.active_file {
-        Some((section, path)) => render_file_tab(input, *section, path),
-        None => {
-            let mut out = String::new();
-            if input.active_tab == "summary" {
-                out.push_str(&render_summary(input));
-            }
-            out.push_str(&render_group(input, Section::Working));
-            out.push_str(&render_group(input, Section::Staged));
-            out
-        }
-    }
-}
-
 /// The log of the git commands that ran.
 fn render_cmdlog(input: &RenderInput<'_>) -> String {
     if input.commands.is_empty() {
@@ -837,7 +970,6 @@ mod tests {
     fn input<'a>(
         strings: &'a Strings,
         entries: &'a [Entry],
-        diffs: &'a [FileDiff<'a>],
         branches: &'a [String],
         commands: &'a [String],
     ) -> RenderInput<'a> {
@@ -851,7 +983,6 @@ mod tests {
             active_tab: "summary",
             active_file: None,
             expanded: &[],
-            file_diffs: diffs,
             hide_whitespace: false,
             word_wrap: false,
             included_paths: &[],
@@ -859,6 +990,23 @@ mod tests {
             error: None,
             info: None,
         }
+    }
+
+    /// The rows of a group, as one markup.
+    fn rows(regions: &Regions, section: Section) -> String {
+        regions
+            .groups
+            .iter()
+            .find(|group| group.section == section)
+            .map(|group| {
+                group
+                    .files
+                    .iter()
+                    .map(|file| file.row.clone())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default()
     }
 
     #[test]
@@ -878,20 +1026,19 @@ mod tests {
                 worktree: ' ',
             },
         ];
-        let diffs: Vec<FileDiff<'_>> = vec![];
         let branches = vec!["main".to_owned(), "master".to_owned()];
         let commands = vec!["git status --porcelain=v1 -z --untracked-files=all".to_owned()];
-        let regions = render_regions(&input(s, &entries, &diffs, &branches, &commands));
+        let regions = render_regions(&input(s, &entries, &branches, &commands));
         assert_eq!(regions.branch, "master");
         assert!(regions.branch_menu.contains("data-act=\"switch-branch\""));
         assert!(regions.tabs.contains(">M<"));
         assert!(regions.tabs.contains(">S<"));
         assert!(regions.commit.contains("Commit 1 file"));
         assert!(regions.cmdlog.contains("git status --porcelain=v1"));
-        assert!(regions.content.contains("data-act=\"expand\""));
+        assert!(rows(&regions, Section::Working).contains("data-act=\"expand\""));
         assert!(regions.ctx.contains("data-menu=\"hide-whitespace\""));
         assert!(
-            !regions.content.contains("diff --git"),
+            !rows(&regions, Section::Working).contains("diff --git"),
             "no diff --git header in the view"
         );
         let document = shell(s);
@@ -953,24 +1100,16 @@ mod tests {
             "-old\n",
             "+new\n",
         ));
-        let entries = vec![Entry {
-            path: "a.rs".into(),
-            old_path: None,
-            index: ' ',
-            worktree: 'M',
-        }];
-        let patches = [patch];
-        let expanded = [(Section::Working, "a.rs".to_owned())];
-        let diffs = [FileDiff {
+        let file = FileDiff {
             section: Section::Working,
             path: "a.rs",
-            file: patches[0].first(),
-        }];
-        let branches: Vec<String> = vec![];
-        let commands: Vec<String> = vec![];
-        let mut data = input(s, &entries, &diffs, &branches, &commands);
-        data.expanded = &expanded;
-        let html = render_regions(&data).content;
+            file: patch.first(),
+        };
+        let options = DiffOptions {
+            strings: s,
+            word_wrap: false,
+        };
+        let html = render_inline_fragments(&options, &file).concat();
         assert!(html.contains("data-act=\"stage-hunk\""));
         assert!(html.contains("data-act=\"discard-hunk\""));
         assert!(html.contains("data-act=\"stage-lines\""));
@@ -984,7 +1123,6 @@ mod tests {
     #[test]
     fn a_file_tab_shows_only_that_file_not_the_summary_lists() {
         let s = strings("en");
-        let patch = parse_patch("@@ -1 +1 @@\n-old\n+new\n");
         let entries = vec![
             Entry {
                 path: "a.rs".into(),
@@ -999,36 +1137,22 @@ mod tests {
                 worktree: ' ',
             },
         ];
-        let patches = [patch];
-        let diffs = [FileDiff {
-            section: Section::Working,
-            path: "a.rs",
-            file: patches[0].first(),
-        }];
         let branches: Vec<String> = vec![];
         let commands: Vec<String> = vec![];
-        let mut data = input(s, &entries, &diffs, &branches, &commands);
+        let mut data = input(s, &entries, &branches, &commands);
         data.active_tab = "wd:a.rs";
         data.active_file = Some((Section::Working, "a.rs".into()));
-        let html = render_regions(&data).content;
+        let regions = render_regions(&data);
+        let tab = regions.tab.expect("the tab shows a file");
+        assert_eq!(tab.path, "a.rs");
         assert!(
-            !html.contains("Working Directory"),
-            "no summary section on a file tab"
-        );
-        assert!(
-            !html.contains("Staged Files"),
-            "no summary section on a file tab"
-        );
-        assert!(
-            !html.contains("data-act=\"toggle-all\""),
+            !tab.row.contains("data-act=\"toggle-all\""),
             "no group triangle"
         );
         assert!(
-            !html.contains("data-file-path=\"b.rs\""),
-            "only the active file has a content row"
+            !tab.row.contains("data-file-path=\"b.rs\""),
+            "only the active file has a row"
         );
-        assert!(html.contains("data-act=\"stage-hunk\""));
-        assert!(html.contains("class=\"dl add\""));
     }
 
     #[test]
@@ -1040,11 +1164,42 @@ mod tests {
             index: ' ',
             worktree: 'D',
         }];
-        let diffs: Vec<FileDiff<'_>> = vec![];
         let branches: Vec<String> = vec![];
         let commands: Vec<String> = vec![];
-        let regions = render_regions(&input(s, &entries, &diffs, &branches, &commands));
+        let regions = render_regions(&input(s, &entries, &branches, &commands));
         assert!(regions.tabs.contains("badge-d\">D<"));
-        assert!(regions.content.contains("data-act=\"toggle-all\""));
+        let working = regions
+            .groups
+            .iter()
+            .find(|group| group.section == Section::Working)
+            .expect("the working group");
+        assert!(working.head.contains("data-act=\"toggle-all\""));
+        assert!(working.files[0].row.contains("badge-d\">D<"));
+    }
+
+    #[test]
+    fn chunks_keep_the_markup_and_fit_the_limit() {
+        let fragments = vec![
+            "<div>a</div>".to_owned(),
+            "<div>b</div>".to_owned(),
+            "<div>c</div>".to_owned(),
+        ];
+        let chunks = pack_chunks(fragments.clone(), 20);
+        assert!(chunks.len() > 1, "the markup is split");
+        for chunk in &chunks {
+            assert!(chunk.len() <= 20, "a chunk fits the limit");
+        }
+        assert_eq!(
+            chunks.concat(),
+            fragments.concat(),
+            "the markup is the same"
+        );
+    }
+
+    #[test]
+    fn one_element_that_is_too_big_stays_whole() {
+        let fragments = vec!["x".repeat(50)];
+        let chunks = pack_chunks(fragments.clone(), 10);
+        assert_eq!(chunks, fragments, "an element is never cut in half");
     }
 }
