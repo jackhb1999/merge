@@ -20,6 +20,8 @@ pub struct Action {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
+    /// The frame loaded and asks for the state of the view.
+    Ready,
     /// The commit message textbox changed.
     Text(String),
     /// A tab was clicked; `key` is `summary`, `wd:<path>` or `staged:<path>`.
@@ -66,6 +68,7 @@ pub fn parse(raw: &str) -> Option<Message> {
     let value: Value = serde_json::from_str(raw).ok()?;
     let kind = value.get("t")?.as_str()?;
     match kind {
+        "ready" => Some(Message::Ready),
         "msg" => Some(Message::Text(text(&value, "v")?)),
         "tab" => Some(Message::Tab {
             key: text(&value, "key")?,

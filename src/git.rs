@@ -117,7 +117,12 @@ pub struct DiffLine {
     pub old_no: Option<u32>,
     pub new_no: Option<u32>,
     pub mark: char,
+    /// The line's text without its terminator. The CR of a CRLF file belongs
+    /// to the content and is kept, so a rebuilt patch matches the same bytes.
     pub content: String,
+    /// The file's line ends without a newline: git wrote a
+    /// `\ No newline at end of file` marker after it.
+    pub no_newline: bool,
 }
 
 /// A hunk of a patch.
@@ -126,30 +131,66 @@ pub struct Hunk {
     pub header: String,
     pub old_start: u32,
     pub new_start: u32,
+    /// The text after the closing `@@`, e.g. ` fn main()`.
+    pub context: String,
     pub lines: Vec<DiffLine>,
+}
+
+/// One file of a diff: its header lines and its hunks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PatchFile {
+    /// Lines before the first hunk (`diff --git`, `index`, `---`, `+++`).
+    pub meta: Vec<String>,
+    pub hunks: Vec<Hunk>,
 }
 
 /// A parsed `git diff` patch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Patch {
-    /// Lines before the first hunk (`diff --git`, `index`, `---`, `+++`).
-    pub meta: Vec<String>,
-    pub hunks: Vec<Hunk>,
+    /// One entry per file in the diff.
+    pub files: Vec<PatchFile>,
+}
+
+/// An empty file section, used when a diff had no hunks.
+static EMPTY_FILE: PatchFile = PatchFile {
+    meta: Vec::new(),
+    hunks: Vec::new(),
+};
+
+impl Patch {
+    /// The first file of the diff, or an empty one.
+    pub fn first(&self) -> &PatchFile {
+        self.files.first().unwrap_or(&EMPTY_FILE)
+    }
 }
 
 struct HunkBuilder {
     header: String,
     old_start: u32,
     new_start: u32,
+    context: String,
     old_no: u32,
     new_no: u32,
     lines: Vec<DiffLine>,
 }
 
-fn parse_hunk_start(head: &str) -> (u32, u32) {
+impl HunkBuilder {
+    fn build(self) -> Hunk {
+        Hunk {
+            header: self.header,
+            old_start: self.old_start,
+            new_start: self.new_start,
+            context: self.context,
+            lines: self.lines,
+        }
+    }
+}
+
+/// The old and new start of a hunk, and the text after its closing `@@`.
+fn parse_hunk_header(line: &str) -> (u32, u32, String) {
     let mut old_start = 1;
     let mut new_start = 1;
-    for part in head.split_whitespace() {
+    for part in line.split_whitespace() {
         let (sign, value) = match part.as_bytes().first() {
             Some(b'-') => ('-', &part[1..]),
             Some(b'+') => ('+', &part[1..]),
@@ -163,31 +204,60 @@ fn parse_hunk_start(head: &str) -> (u32, u32) {
             }
         }
     }
-    (old_start, new_start)
+    let context = match line.match_indices("@@").nth(1) {
+        Some((index, _)) => line[index + 2..].to_owned(),
+        None => String::new(),
+    };
+    (old_start, new_start, context)
+}
+
+/// The lines of a patch, without their terminators. The CR of a CRLF file
+/// belongs to the line and is kept.
+fn split_lines(diff: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = diff.split('\n').collect();
+    if lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines
 }
 
 /// Parse a `git diff` patch into hunks with old/new line numbers.
+///
+/// The bytes git wrote are kept: a CR that belongs to a CRLF file stays in
+/// the content, and a `\ No newline at end of file` marker becomes a flag on
+/// the line it follows. Only the lines before a hunk are read as file
+/// headers, so a `+++` or `---` inside a hunk stays content.
 pub fn parse_patch(diff: &str) -> Patch {
-    let mut meta = Vec::new();
-    let mut hunks = Vec::new();
+    let mut files: Vec<PatchFile> = Vec::new();
+    let mut meta: Vec<String> = Vec::new();
+    let mut hunks: Vec<Hunk> = Vec::new();
     let mut current: Option<HunkBuilder> = None;
 
-    for raw in diff.lines() {
-        let text = raw.strip_suffix('\r').unwrap_or(raw).to_owned();
-        if let Some(head) = text.strip_prefix("@@") {
+    for raw in split_lines(diff) {
+        if raw.starts_with("diff --git ") {
+            // A new file: the previous headers and hunk are complete.
             if let Some(builder) = current.take() {
-                hunks.push(Hunk {
-                    header: builder.header,
-                    old_start: builder.old_start,
-                    new_start: builder.new_start,
-                    lines: builder.lines,
+                hunks.push(builder.build());
+            }
+            if !meta.is_empty() || !hunks.is_empty() {
+                files.push(PatchFile {
+                    meta: std::mem::take(&mut meta),
+                    hunks: std::mem::take(&mut hunks),
                 });
             }
-            let (old_start, new_start) = parse_hunk_start(head);
+            meta.push(raw.to_owned());
+            continue;
+        }
+        if raw.starts_with("@@") {
+            if let Some(builder) = current.take() {
+                hunks.push(builder.build());
+            }
+            let (old_start, new_start, context) = parse_hunk_header(raw);
             current = Some(HunkBuilder {
-                header: text.clone(),
+                header: raw.to_owned(),
                 old_start,
                 new_start,
+                context,
                 old_no: old_start,
                 new_no: new_start,
                 lines: Vec::new(),
@@ -196,16 +266,25 @@ pub fn parse_patch(diff: &str) -> Patch {
         }
 
         let Some(builder) = &mut current else {
-            meta.push(text);
+            meta.push(raw.to_owned());
             continue;
         };
 
-        let first = text.as_bytes().first().copied();
+        let Some(first) = raw.as_bytes().first().copied() else {
+            continue;
+        };
+        if first == b'\\' {
+            // `\ No newline at end of file` belongs to the line above it.
+            if let Some(last) = builder.lines.last_mut() {
+                last.no_newline = true;
+            }
+            continue;
+        }
         let (kind, mark, content) = match first {
-            Some(b'+') if !text.starts_with("+++") => (DiffKind::Add, '+', text[1..].to_owned()),
-            Some(b'-') if !text.starts_with("---") => (DiffKind::Remove, '-', text[1..].to_owned()),
-            Some(b' ') => (DiffKind::Context, ' ', text[1..].to_owned()),
-            _ => (DiffKind::Meta, '\\', text.clone()),
+            b'+' => (DiffKind::Add, '+', raw[1..].to_owned()),
+            b'-' => (DiffKind::Remove, '-', raw[1..].to_owned()),
+            b' ' => (DiffKind::Context, ' ', raw[1..].to_owned()),
+            _ => (DiffKind::Meta, '\\', raw.to_owned()),
         };
 
         let (old_no, new_no) = match kind {
@@ -229,18 +308,58 @@ pub fn parse_patch(diff: &str) -> Patch {
             new_no,
             mark,
             content,
+            no_newline: false,
         });
     }
 
     if let Some(builder) = current.take() {
-        hunks.push(Hunk {
-            header: builder.header,
-            old_start: builder.old_start,
-            new_start: builder.new_start,
-            lines: builder.lines,
-        });
+        hunks.push(builder.build());
     }
-    Patch { meta, hunks }
+    if !meta.is_empty() || !hunks.is_empty() {
+        files.push(PatchFile { meta, hunks });
+    }
+    Patch { files }
+}
+
+/// What a line of a hunk becomes in the generated patch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Unchanged: it is on both sides.
+    Context,
+    /// A new line the user staged.
+    Add,
+    /// A removed line the user staged.
+    Remove,
+    /// Not part of the patch.
+    Drop,
+    /// A removed line the user did not stage: it stays in the index.
+    Kept,
+}
+
+/// Write one line of a patch body, with git's marker for a missing newline.
+fn push_line(out: &mut String, mark: char, line: &DiffLine, no_newline: bool) {
+    out.push(mark);
+    out.push_str(&line.content);
+    out.push('\n');
+    if no_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
+}
+
+/// A hunk range as git writes it: the count is left out when it is one.
+fn range(start: u32, count: u32) -> String {
+    if count == 1 {
+        start.to_string()
+    } else {
+        format!("{start},{count}")
+    }
+}
+
+/// Whether the new side of the patch has a line after `index`.
+fn new_side_continues(roles: &[Role], index: usize) -> bool {
+    roles[index + 1..]
+        .iter()
+        .any(|role| matches!(role, Role::Context | Role::Add | Role::Kept))
 }
 
 /// Build a patch containing only `selected` changed lines of one hunk.
@@ -248,51 +367,101 @@ pub fn parse_patch(diff: &str) -> Patch {
 /// Unselected removals become context lines (they stay in the index) and
 /// unselected additions are dropped, which is the same transformation
 /// `git add -p` applies. The hunk counts are recomputed so `git apply`
-/// accepts the result. `selected` holds indices into `Hunk::lines`; an
-/// empty slice means the whole hunk.
-pub fn build_partial_patch(patch: &Patch, hunk_index: usize, selected: &[usize]) -> Option<String> {
-    let hunk = patch.hunks.get(hunk_index)?;
+/// accepts the result. Line terminators and the state of the file's last
+/// line are kept, so the patch applies to the same bytes git wrote.
+/// `selected` holds indices into `Hunk::lines`; an empty slice means the
+/// whole hunk.
+pub fn build_partial_patch(
+    patch: &Patch,
+    file_index: usize,
+    hunk_index: usize,
+    selected: &[usize],
+) -> Option<String> {
+    let file = patch.files.get(file_index)?;
+    let hunk = file.hunks.get(hunk_index)?;
     let all = selected.is_empty();
+
+    let roles: Vec<Role> = hunk
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let included = all || selected.contains(&index);
+            match line.kind {
+                DiffKind::Context => Role::Context,
+                DiffKind::Add => {
+                    if included {
+                        Role::Add
+                    } else {
+                        Role::Drop
+                    }
+                }
+                DiffKind::Remove => {
+                    if included {
+                        Role::Remove
+                    } else {
+                        Role::Kept
+                    }
+                }
+                DiffKind::Meta => Role::Drop,
+            }
+        })
+        .collect();
+
+    // The last line of the new file decides whether the staged file ends
+    // with a newline.
+    let new_file_no_newline = hunk
+        .lines
+        .iter()
+        .filter(|line| matches!(line.kind, DiffKind::Context | DiffKind::Add))
+        .last()
+        .is_some_and(|line| line.no_newline);
+
     let mut body = String::new();
     let mut old_count = 0_u32;
     let mut new_count = 0_u32;
     let mut staged_any = false;
 
     for (index, line) in hunk.lines.iter().enumerate() {
-        let included = all || selected.contains(&index);
-        match line.kind {
-            DiffKind::Context => {
-                body.push(' ');
-                body.push_str(&line.content);
-                body.push('\n');
+        match roles[index] {
+            Role::Context => {
+                push_line(&mut body, ' ', line, line.no_newline);
                 old_count += 1;
                 new_count += 1;
             }
-            DiffKind::Add => {
-                if included {
-                    body.push('+');
-                    body.push_str(&line.content);
-                    body.push('\n');
-                    new_count += 1;
-                    staged_any = true;
-                }
+            Role::Add => {
+                push_line(&mut body, '+', line, line.no_newline);
+                new_count += 1;
+                staged_any = true;
             }
-            DiffKind::Remove => {
-                if included {
-                    body.push('-');
-                    body.push_str(&line.content);
-                    body.push('\n');
+            Role::Remove => {
+                push_line(&mut body, '-', line, line.no_newline);
+                old_count += 1;
+                staged_any = true;
+            }
+            Role::Kept => {
+                if !line.no_newline {
+                    // The same on both sides.
+                    push_line(&mut body, ' ', line, false);
                     old_count += 1;
-                    staged_any = true;
+                    new_count += 1;
+                } else if !new_side_continues(&roles, index) && new_file_no_newline {
+                    // The staged file ends here without a newline, like the
+                    // file it is staged from.
+                    push_line(&mut body, ' ', line, true);
+                    old_count += 1;
+                    new_count += 1;
                 } else {
-                    body.push(' ');
-                    body.push_str(&line.content);
-                    body.push('\n');
+                    // The old side's line has no newline but the new side
+                    // needs one, which one context line cannot say: git
+                    // shows the line as a removal and an addition.
+                    push_line(&mut body, '-', line, true);
+                    push_line(&mut body, '+', line, false);
                     old_count += 1;
                     new_count += 1;
                 }
             }
-            DiffKind::Meta => {}
+            Role::Drop => {}
         }
     }
 
@@ -300,11 +469,13 @@ pub fn build_partial_patch(patch: &Patch, hunk_index: usize, selected: &[usize])
         return None;
     }
     let header = format!(
-        "@@ -{},{} +{},{} @@",
-        hunk.old_start, old_count, hunk.new_start, new_count
+        "@@ -{} +{} @@{}",
+        range(hunk.old_start, old_count),
+        range(hunk.new_start, new_count),
+        hunk.context
     );
     let mut out = String::new();
-    for line in &patch.meta {
+    for line in &file.meta {
         out.push_str(line);
         out.push('\n');
     }
@@ -518,6 +689,9 @@ impl<'a> Git<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
 
     const PATCH: &str = concat!(
         "diff --git a/README.md b/README.md\n",
@@ -531,6 +705,10 @@ mod tests {
         "+also\n",
         " end\n",
     );
+
+    fn hunks(patch: &Patch) -> &[Hunk] {
+        &patch.files[0].hunks
+    }
 
     #[test]
     fn parses_status_including_rename_and_untracked() {
@@ -550,9 +728,10 @@ mod tests {
     #[test]
     fn parses_a_patch_with_hunk_and_line_numbers() {
         let patch = parse_patch(PATCH);
-        assert_eq!(patch.meta.len(), 4);
-        assert_eq!(patch.hunks.len(), 1);
-        let hunk = &patch.hunks[0];
+        assert_eq!(patch.files.len(), 1);
+        assert_eq!(patch.files[0].meta.len(), 4);
+        assert_eq!(hunks(&patch).len(), 1);
+        let hunk = &hunks(&patch)[0];
         assert_eq!((hunk.old_start, hunk.new_start), (4, 4));
         assert_eq!(hunk.lines.len(), 5);
         assert_eq!(
@@ -562,7 +741,8 @@ mod tests {
                 old_no: Some(4),
                 new_no: Some(4),
                 mark: ' ',
-                content: "old".into()
+                content: "old".into(),
+                no_newline: false,
             }
         );
         assert_eq!(
@@ -572,7 +752,8 @@ mod tests {
                 old_no: Some(5),
                 new_no: None,
                 mark: '-',
-                content: "gone".into()
+                content: "gone".into(),
+                no_newline: false,
             }
         );
         assert_eq!(
@@ -582,7 +763,8 @@ mod tests {
                 old_no: None,
                 new_no: Some(5),
                 mark: '+',
-                content: "added".into()
+                content: "added".into(),
+                no_newline: false,
             }
         );
         assert_eq!(
@@ -592,7 +774,8 @@ mod tests {
                 old_no: Some(6),
                 new_no: Some(7),
                 mark: ' ',
-                content: "end".into()
+                content: "end".into(),
+                no_newline: false,
             }
         );
     }
@@ -600,7 +783,7 @@ mod tests {
     #[test]
     fn whole_hunk_patch_keeps_every_changed_line() {
         let patch = parse_patch(PATCH);
-        let built = build_partial_patch(&patch, 0, &[]).unwrap();
+        let built = build_partial_patch(&patch, 0, 0, &[]).unwrap();
         assert!(built.contains("@@ -4,3 +4,4 @@"));
         assert!(built.contains("-gone"));
         assert!(built.contains("+added"));
@@ -608,9 +791,16 @@ mod tests {
     }
 
     #[test]
+    fn whole_hunk_patch_is_the_patch_git_wrote() {
+        let patch = parse_patch(PATCH);
+        let built = build_partial_patch(&patch, 0, 0, &[]).unwrap();
+        assert_eq!(built, PATCH);
+    }
+
+    #[test]
     fn partial_patch_keeps_unselected_removals_as_context() {
         let patch = parse_patch(PATCH);
-        let built = build_partial_patch(&patch, 0, &[2]).unwrap();
+        let built = build_partial_patch(&patch, 0, 0, &[2]).unwrap();
         assert!(built.contains("@@ -4,3 +4,4 @@"));
         assert!(
             built.contains(" gone"),
@@ -624,10 +814,10 @@ mod tests {
     #[test]
     fn empty_selection_of_only_context_has_no_patch() {
         let mut patch = parse_patch(PATCH);
-        patch.hunks[0]
+        patch.files[0].hunks[0]
             .lines
             .retain(|line| line.kind == DiffKind::Context);
-        assert_eq!(build_partial_patch(&patch, 0, &[]), None);
+        assert_eq!(build_partial_patch(&patch, 0, 0, &[]), None);
     }
 
     #[test]
@@ -635,6 +825,322 @@ mod tests {
         assert_eq!(
             describe_command(&["add", "--", "my file.rs"]),
             "git add -- \"my file.rs\""
+        );
+    }
+
+    #[test]
+    fn keeps_the_carriage_return_of_a_crlf_file() {
+        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\r\n+new\r\n";
+        let patch = parse_patch(diff);
+        let hunk = &hunks(&patch)[0];
+        assert_eq!(hunk.lines[0].content, "old\r");
+        assert_eq!(hunk.lines[1].content, "new\r");
+        let built = build_partial_patch(&patch, 0, 0, &[]).unwrap();
+        assert_eq!(built, diff);
+    }
+
+    #[test]
+    fn marks_the_line_without_a_final_newline() {
+        let diff = concat!(
+            "diff --git a/f b/f\n",
+            "--- a/f\n",
+            "+++ b/f\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "\\ No newline at end of file\n",
+            "+new\n",
+            "\\ No newline at end of file\n",
+        );
+        let patch = parse_patch(diff);
+        let hunk = &hunks(&patch)[0];
+        assert!(hunk.lines[0].no_newline);
+        assert!(hunk.lines[1].no_newline);
+        let built = build_partial_patch(&patch, 0, 0, &[]).unwrap();
+        assert_eq!(built, diff);
+    }
+
+    #[test]
+    fn treats_header_lookalikes_inside_a_hunk_as_content() {
+        let diff = concat!(
+            "diff --git a/f b/f\n",
+            "--- a/f\n",
+            "+++ b/f\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+++counter;\n",
+        );
+        let patch = parse_patch(diff);
+        let hunk = &hunks(&patch)[0];
+        assert_eq!(hunk.lines[0].kind, DiffKind::Remove);
+        assert_eq!(hunk.lines[1].kind, DiffKind::Add);
+        assert_eq!(hunk.lines[1].content, "++counter;");
+        let built = build_partial_patch(&patch, 0, 0, &[]).unwrap();
+        assert_eq!(built, diff);
+    }
+
+    #[test]
+    fn reads_the_headers_of_every_file_of_a_diff() {
+        let diff = concat!(
+            "diff --git a/a.txt b/a.txt\n",
+            "--- a/a.txt\n",
+            "+++ b/a.txt\n",
+            "@@ -1 +1 @@\n",
+            "-one\n",
+            "+two\n",
+            "diff --git a/b.txt b/b.txt\n",
+            "--- a/b.txt\n",
+            "+++ b/b.txt\n",
+            "@@ -1 +1 @@\n",
+            "-three\n",
+            "+four\n",
+        );
+        let patch = parse_patch(diff);
+        assert_eq!(patch.files.len(), 2);
+        assert_eq!(patch.files[0].hunks.len(), 1);
+        assert_eq!(patch.files[1].hunks.len(), 1);
+        assert_eq!(patch.files[1].meta[0], "diff --git a/b.txt b/b.txt");
+        let built = build_partial_patch(&patch, 1, 0, &[]).unwrap();
+        assert!(built.starts_with("diff --git a/b.txt b/b.txt\n"));
+        assert!(built.contains("-three"));
+    }
+
+    /// Whether the real `git` can be run.
+    fn git_available() -> bool {
+        Command::new("git").arg("--version").output().is_ok()
+    }
+
+    /// A throwaway repository that runs the real `git`.
+    struct Repo {
+        dir: PathBuf,
+    }
+
+    impl Repo {
+        fn new(name: &str) -> Option<Repo> {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("merge-git-tests")
+                .join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).ok()?;
+            let repo = Repo { dir };
+            repo.run(&["init", "--quiet"])?;
+            repo.run(&["config", "user.email", "test@example.com"])?;
+            repo.run(&["config", "user.name", "Test"])?;
+            repo.run(&["config", "core.autocrlf", "false"])?;
+            Some(repo)
+        }
+
+        fn run(&self, args: &[&str]) -> Option<String> {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(&self.dir)
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) {
+            std::fs::write(self.dir.join(name), bytes).unwrap();
+        }
+
+        /// Apply a patch to the index, the way the plugin stages a hunk.
+        fn apply_cached(&self, patch: &str) -> bool {
+            let mut child = match Command::new("git")
+                .args(["apply", "--cached", "--whitespace=nowarn", "-"])
+                .current_dir(&self.dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(_) => return false,
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(patch.as_bytes());
+            }
+            child.wait().map(|status| status.success()).unwrap_or(false)
+        }
+
+        /// The bytes the index holds for a path.
+        fn index_bytes(&self, path: &str) -> Vec<u8> {
+            Command::new("git")
+                .args(["show", &format!(":{path}")])
+                .current_dir(&self.dir)
+                .output()
+                .map(|output| output.stdout)
+                .unwrap_or_default()
+        }
+
+        /// Stage the first hunk of a file's diff, as the plugin does.
+        fn stage_first_hunk(&self, path: &str) -> Option<Vec<u8>> {
+            self.stage_hunk(path, &[])
+        }
+
+        /// Stage one hunk of a file's diff with the given selected lines.
+        fn stage_hunk(&self, path: &str, selected: &[usize]) -> Option<Vec<u8>> {
+            let diff = self.run(&["diff", "--", path])?;
+            let patch = parse_patch(&diff);
+            let built = build_partial_patch(&patch, 0, 0, selected)?;
+            if !self.apply_cached(&built) {
+                return None;
+            }
+            Some(self.index_bytes(path))
+        }
+    }
+
+    #[test]
+    fn stages_a_hunk_without_adding_a_final_newline() {
+        if !git_available() {
+            return;
+        }
+        let Some(repo) = Repo::new("eof-added") else {
+            return;
+        };
+        repo.write("f.txt", b"old\n");
+        repo.run(&["add", "f.txt"]);
+        repo.run(&["commit", "--quiet", "-m", "base"]);
+        repo.write("f.txt", b"new");
+        assert_eq!(
+            repo.stage_first_hunk("f.txt").as_deref(),
+            Some(&b"new"[..]),
+            "the staged file keeps the missing final newline"
+        );
+    }
+
+    #[test]
+    fn stages_a_hunk_when_neither_side_ends_with_a_newline() {
+        if !git_available() {
+            return;
+        }
+        let Some(repo) = Repo::new("eof-both") else {
+            return;
+        };
+        repo.write("f.txt", b"old");
+        repo.run(&["add", "f.txt"]);
+        repo.run(&["commit", "--quiet", "-m", "base"]);
+        repo.write("f.txt", b"new");
+        assert_eq!(
+            repo.stage_first_hunk("f.txt").as_deref(),
+            Some(&b"new"[..]),
+            "a patch without final newlines applies"
+        );
+    }
+
+    #[test]
+    fn stages_a_hunk_of_a_crlf_file() {
+        if !git_available() {
+            return;
+        }
+        let Some(repo) = Repo::new("crlf") else {
+            return;
+        };
+        repo.write("f.txt", b"a\r\nb\r\n");
+        repo.run(&["add", "f.txt"]);
+        repo.run(&["commit", "--quiet", "-m", "base"]);
+        repo.write("f.txt", b"a\r\nB\r\n");
+        assert_eq!(
+            repo.stage_first_hunk("f.txt").as_deref(),
+            Some(&b"a\r\nB\r\n"[..]),
+            "the CR of a CRLF file survives"
+        );
+    }
+
+    #[test]
+    fn stages_a_hunk_whose_line_looks_like_a_header() {
+        if !git_available() {
+            return;
+        }
+        let Some(repo) = Repo::new("lookalike") else {
+            return;
+        };
+        repo.write("f.txt", b"old\n");
+        repo.run(&["add", "f.txt"]);
+        repo.run(&["commit", "--quiet", "-m", "base"]);
+        repo.write("f.txt", b"++counter;\n");
+        assert_eq!(
+            repo.stage_first_hunk("f.txt").as_deref(),
+            Some(&b"++counter;\n"[..]),
+            "a line that looks like a header is content"
+        );
+    }
+
+    #[test]
+    fn stages_a_hunk_that_removes_a_markdown_divider() {
+        if !git_available() {
+            return;
+        }
+        let Some(repo) = Repo::new("divider") else {
+            return;
+        };
+        repo.write("f.txt", b"a\n---\nb\n");
+        repo.run(&["add", "f.txt"]);
+        repo.run(&["commit", "--quiet", "-m", "base"]);
+        repo.write("f.txt", b"a\nb\n");
+        assert_eq!(
+            repo.stage_first_hunk("f.txt").as_deref(),
+            Some(&b"a\nb\n"[..]),
+            "a removed divider is content, not a header"
+        );
+    }
+
+    #[test]
+    fn stages_only_the_selected_lines_of_a_hunk() {
+        if !git_available() {
+            return;
+        }
+        let Some(repo) = Repo::new("partial") else {
+            return;
+        };
+        repo.write("f.txt", b"a\nb\n");
+        repo.run(&["add", "f.txt"]);
+        repo.run(&["commit", "--quiet", "-m", "base"]);
+        repo.write("f.txt", b"a\nB\nc\n");
+        assert_eq!(
+            repo.stage_hunk("f.txt", &[1, 2]).as_deref(),
+            Some(&b"a\nB\n"[..]),
+            "only the selected lines are staged"
+        );
+    }
+
+    #[test]
+    fn stages_a_part_that_ends_without_a_newline() {
+        if !git_available() {
+            return;
+        }
+        let Some(repo) = Repo::new("partial-eof") else {
+            return;
+        };
+        repo.write("f.txt", b"a\nb\n");
+        repo.run(&["add", "f.txt"]);
+        repo.run(&["commit", "--quiet", "-m", "base"]);
+        repo.write("f.txt", b"a\nB");
+        assert_eq!(
+            repo.stage_hunk("f.txt", &[1, 2]).as_deref(),
+            Some(&b"a\nB"[..]),
+            "a staged part keeps the missing final newline"
+        );
+    }
+
+    #[test]
+    fn keeps_the_missing_newline_of_an_added_line() {
+        if !git_available() {
+            return;
+        }
+        let Some(repo) = Repo::new("added-eof") else {
+            return;
+        };
+        repo.write("f.txt", b"a\nb\n");
+        repo.run(&["add", "f.txt"]);
+        repo.run(&["commit", "--quiet", "-m", "base"]);
+        repo.write("f.txt", b"a\nb\nc");
+        assert_eq!(
+            repo.stage_hunk("f.txt", &[2]).as_deref(),
+            Some(&b"a\nb\nc"[..]),
+            "an added line without a final newline stays that way"
         );
     }
 }

@@ -4,7 +4,7 @@
 //! folding, word wrap) is handled by the page itself. Inline diffs arrive over
 //! `openidea.onMessage`, so opening a file never reloads the frame.
 
-use crate::git::{DiffKind, DiffLine, Entry, Hunk, Patch, Section};
+use crate::git::{DiffKind, DiffLine, Entry, Hunk, PatchFile, Section};
 use crate::highlight::{escape_html as esc, highlight};
 use crate::i18n::Strings;
 
@@ -12,7 +12,7 @@ use crate::i18n::Strings;
 pub struct FileDiff<'a> {
     pub section: Section,
     pub path: &'a str,
-    pub patch: &'a Patch,
+    pub file: &'a PatchFile,
 }
 
 /// Options needed to render a single file's diff, also used for incremental
@@ -119,6 +119,7 @@ textarea:focus{outline:1px solid var(--openidea-focus-ring,#4a90e2)}
 .sep{height:1px;margin:4px 0;background:var(--openidea-border,#ddd)}
 .cmdlog{padding:7px 10px;border-top:1px solid var(--openidea-border,#ccc);color:var(--openidea-fg-muted,#777);font-size:11px}
 .cmdlog code{display:block;font-family:var(--openidea-font-mono,monospace);white-space:pre-wrap;word-break:break-all}
+#cmdlog:empty,#msg-status:empty{display:none}
 </style></head><body>"#;
 
 const SCRIPT: &str = r#"<script>
@@ -126,7 +127,9 @@ const SCRIPT: &str = r#"<script>
   var msg=document.getElementById('msg');
   var menu=document.getElementById('ctx');
   var ctxTarget=null;
+  var acked=false;
   function send(o){ if(window.openidea && typeof openidea.postMessage==='function'){ openidea.postMessage(JSON.stringify(o)); } }
+  function setHtml(id,html){ var el=document.getElementById(id); if(el && html!==null && html!==undefined){ el.innerHTML=html; } }
   function hideMenu(){ if(menu){ menu.hidden=true; } }
   function selectedLines(hunk){ return Array.from(hunk.querySelectorAll('.dl.selected')).map(function(el){ return Number(el.getAttribute('data-line')); }); }
   function fileInfo(el){ var f=el.closest('[data-file-sec]'); return f?{path:f.getAttribute('data-file-path'),sec:f.getAttribute('data-file-sec')}:{path:null,sec:null}; }
@@ -211,9 +214,32 @@ const SCRIPT: &str = r#"<script>
     var tri=f.querySelector('[data-act="expand"]'); if(tri){ tri.textContent=open?'▾':'▸'; }
     var row=f.querySelector('.row'); if(row){ row.classList.toggle('expanded',!!open); }
   }
+  function setActiveTab(key){
+    var tabs=document.querySelectorAll('.tab');
+    for(var i=0;i<tabs.length;i++){
+      tabs[i].classList.toggle('active', tabs[i].getAttribute('data-tab')===key);
+    }
+  }
+  function applyState(d){
+    acked=true;
+    setHtml('branch-label',d.branch);
+    setHtml('branch-menu',d.branch_menu);
+    setHtml('ctx',d.ctx);
+    setHtml('tabs',d.tabs);
+    setHtml('commit-row',d.commit);
+    setHtml('cursor',d.cursor);
+    setHtml('msg-status',d.status);
+    setHtml('content',d.content);
+    setHtml('cmdlog',d.cmdlog);
+    setHtml('composer-author',d.author);
+    if(typeof d.message==='string' && msg && msg.value!==d.message && document.activeElement!==msg){ msg.value=d.message; }
+    if(d.tab){ setActiveTab(d.tab); }
+  }
   if(window.openidea && typeof openidea.onMessage==='function'){
     openidea.onMessage(function(text){
       var d; try{ d=JSON.parse(text); }catch(err){ return; }
+      if(d.t==='state'){ applyState(d); return; }
+      if(d.t==='tab'){ setHtml('content',d.content); setActiveTab(d.key); return; }
       if(d.t==='inline'){
         var f=findFile(d.sec,d.path);
         if(f){ setInline(f,d.open,d.html); }
@@ -229,11 +255,18 @@ const SCRIPT: &str = r#"<script>
       }
     });
   }
+  // The plugin answers with the whole state. The document is the same every
+  // time, so the frame is never reloaded and the view never flashes.
+  function requestState(){ if(!acked){ send({t:'ready'}); } }
+  requestState();
+  setTimeout(requestState,250);
+  setTimeout(requestState,1000);
 })();
 </script></body></html>"#;
 
 fn render_line(
     out: &mut String,
+    strings: &Strings,
     hunk_index: usize,
     line_index: usize,
     line: &DiffLine,
@@ -248,12 +281,22 @@ fn render_line(
     let old = line.old_no.map(|n| n.to_string()).unwrap_or_default();
     let new = line.new_no.map(|n| n.to_string()).unwrap_or_default();
     let line_no = line.new_no.or(line.old_no).unwrap_or(0);
-    let content = esc(&line.content);
-    let marked = highlight(&line.content, path);
+    // The CR of a CRLF file belongs to the content, but it would break the
+    // line in the page.
+    let text = line.content.strip_suffix('\r').unwrap_or(&line.content);
+    let content = esc(text);
+    let marked = highlight(text, path);
     out.push_str(&format!(
         r#"<div class="dl {class}" data-line="{line_index}" data-hunk="{hunk_index}" data-line-no="{line_no}" data-content="{content}"><span class="ln">{old}</span><span class="ln">{new}</span><span class="mk">{mark}</span><span class="tx">{marked}</span></div>"#,
         mark = esc(&line.mark.to_string())
     ));
+    if line.no_newline {
+        // The file's last line has no newline: git says so below it.
+        out.push_str(&format!(
+            r#"<div class="dl meta"><span class="ln"></span><span class="ln"></span><span class="mk">\</span><span class="tx">{}</span></div>"#,
+            esc(strings.no_newline_at_eof)
+        ));
+    }
 }
 
 fn render_hunk(
@@ -311,7 +354,14 @@ fn render_hunk(
     let mut index = 0;
     while index < hunk.lines.len() {
         if hunk.lines[index].kind != DiffKind::Context {
-            render_line(&mut out, hunk_index, index, &hunk.lines[index], file.path);
+            render_line(
+                &mut out,
+                s,
+                hunk_index,
+                index,
+                &hunk.lines[index],
+                file.path,
+            );
             index += 1;
             continue;
         }
@@ -327,12 +377,12 @@ fn render_hunk(
                 esc(s.unchanged_lines)
             ));
             for (offset, line) in run.iter().enumerate() {
-                render_line(&mut out, hunk_index, start + offset, line, file.path);
+                render_line(&mut out, s, hunk_index, start + offset, line, file.path);
             }
             out.push_str("</div>");
         } else {
             for (offset, line) in run.iter().enumerate() {
-                render_line(&mut out, hunk_index, start + offset, line, file.path);
+                render_line(&mut out, s, hunk_index, start + offset, line, file.path);
             }
         }
     }
@@ -340,16 +390,21 @@ fn render_hunk(
     out
 }
 
+/// Escape text for the HTML body.
+pub fn escape(text: &str) -> String {
+    esc(text)
+}
+
 /// Render just the inline diff of one file, for incremental frame updates.
 pub fn render_inline_diff(options: &DiffOptions<'_>, file: &FileDiff<'_>) -> String {
-    if file.patch.hunks.is_empty() {
+    if file.file.hunks.is_empty() {
         return format!(
             r#"<div class="hunk"><div class="empty">{}</div></div>"#,
             esc(options.strings.no_changes)
         );
     }
     let mut out = String::new();
-    for (index, hunk) in file.patch.hunks.iter().enumerate() {
+    for (index, hunk) in file.file.hunks.iter().enumerate() {
         out.push_str(&render_hunk(options, file, index, hunk));
     }
     out
@@ -368,7 +423,7 @@ fn badge_for(entry: &Entry, section: Section) -> (&'static str, &'static str) {
 
 fn render_tabs(input: &RenderInput<'_>) -> String {
     let s = input.strings;
-    let mut out = String::from(r#"<div class="tabs">"#);
+    let mut out = String::new();
     out.push_str(&format!(
         r#"<div class="tab{active}" data-tab="summary">{summary}</div>"#,
         active = if input.active_tab == "summary" {
@@ -398,7 +453,6 @@ fn render_tabs(input: &RenderInput<'_>) -> String {
             ));
         }
     }
-    out.push_str("</div>");
     out
 }
 
@@ -603,14 +657,12 @@ fn render_menu(input: &RenderInput<'_>) -> String {
     let check = |on: bool| if on { "✓" } else { "" };
     format!(
         concat!(
-            r#"<div id="ctx" class="ctx" hidden>"#,
             r#"<div class="mi" data-menu="open-in-editor">{open}<span>Ctrl+Enter</span></div>"#,
             r#"<div class="mi" data-menu="copy">{copy}<span>Ctrl+C</span></div>"#,
             r#"<div class="mi" data-menu="select-all">{all}<span>Ctrl+A</span></div>"#,
             r#"<div class="sep"></div>"#,
             r#"<div class="mi" data-menu="hide-whitespace">{ws}<span>{ws_check}</span></div>"#,
             r#"<div class="mi" data-menu="word-wrap">{wrap}<span>{wrap_check}</span></div>"#,
-            "</div>"
         ),
         open = esc(s.open_in_editor),
         copy = esc(s.copy),
@@ -622,22 +674,108 @@ fn render_menu(input: &RenderInput<'_>) -> String {
     )
 }
 
-pub fn render(input: &RenderInput<'_>) -> String {
+/// The parts of the view that change when the repository changes. They are
+/// sent to the page as a message, so the frame is never reloaded.
+pub struct Regions {
+    /// The branch name.
+    pub branch: String,
+    /// The list of local branches.
+    pub branch_menu: String,
+    /// The items of the context menu.
+    pub ctx: String,
+    pub tabs: String,
+    /// The commit button.
+    pub commit: String,
+    /// The cursor position shown next to it.
+    pub cursor: String,
+    /// The error and info boxes.
+    pub status: String,
+    /// The summary with the file lists, or the open file.
+    pub content: String,
+    /// The log of the git commands that ran.
+    pub cmdlog: String,
+    /// The author shown above the commit message.
+    pub author: String,
+}
+
+/// The document of the view.
+///
+/// It is the same for every state of the repository: the IDE gives a plugin
+/// frame the key of its document, so a changed document reloads the frame and
+/// the view flashes. The parts that change are sent to the page as messages
+/// instead, and the page asks for the state when it is ready.
+pub fn shell(strings: &Strings) -> String {
+    let mut out = String::with_capacity(16 * 1024);
+    out.push_str(HEAD);
+    out.push_str(&body(strings));
+    out.push_str(SCRIPT);
+    out
+}
+
+/// The markup of the view. Every changing part is an empty region.
+fn body(strings: &Strings) -> String {
+    format!(
+        concat!(
+            r#"<div class="hdr"><div class="branch-box">"#,
+            r#"<button class="branch" data-branches title="{branches}">⑂ <span id="branch-label"></span> ▾</button>"#,
+            r#"<div id="branch-menu" class="branch-menu" hidden></div></div><span class="spacer"></span>"#,
+            r#"<div class="bgroup"><button data-act="pull">↓ {pull}</button></div>"#,
+            r#"<div class="bgroup"><button data-act="push">↑ {push}</button></div>"#,
+            r#"</div>"#,
+            r#"<div id="tabs" class="tabs"></div>"#,
+            r#"<div class="composer"><div class="composer-head"><span>{commit_message}</span><span id="composer-author"></span></div>"#,
+            r#"<textarea id="msg" spellcheck="false" placeholder="{commit_message}" aria-label="{commit_message}"></textarea>"#,
+            r#"<div class="composer-foot"><span class="meta" id="cursor"></span><span id="commit-row"></span></div>"#,
+            r#"<div id="msg-status"></div></div>"#,
+            r#"<div id="content"></div>"#,
+            r#"<div id="ctx" class="ctx" hidden></div>"#,
+            r#"<div id="cmdlog" class="cmdlog"></div>"#,
+        ),
+        branches = esc(strings.branches),
+        pull = esc(strings.pull),
+        push = esc(strings.push),
+        commit_message = esc(strings.commit_message),
+    )
+}
+
+/// Render the parts of the view the plugin updates.
+pub fn render_regions(input: &RenderInput<'_>) -> Regions {
     let s = input.strings;
     let staged = input.entries.iter().filter(|e| e.staged()).count();
     let column = input.message.lines().last().unwrap_or("").chars().count() + 1;
     let noun = if staged == 1 { s.file } else { s.files };
-    let mut out = String::with_capacity(8192);
-    out.push_str(HEAD);
+    Regions {
+        branch: esc(input.branch),
+        branch_menu: render_branch_menu(input),
+        ctx: render_menu(input),
+        tabs: render_tabs(input),
+        commit: format!(
+            r#"<button class="primary" data-act="commit"{disabled}>{commit} {count} {noun}</button>"#,
+            disabled = if staged == 0 { " disabled" } else { "" },
+            commit = esc(s.commit),
+            count = staged,
+            noun = esc(noun)
+        ),
+        cursor: format!(
+            "{line} 1, {column} {col}",
+            line = esc(s.line),
+            column = esc(s.column),
+            col = column
+        ),
+        status: render_status(input),
+        content: render_content(input),
+        cmdlog: render_cmdlog(input),
+        author: format!(
+            r#"<span title="{author}">{name}</span>"#,
+            author = esc(s.author),
+            name = esc(input.author)
+        ),
+    }
+}
 
-    // Header: branch switcher on the left, pull and push on the right.
-    out.push_str(r#"<div class="hdr"><div class="branch-box">"#);
-    out.push_str(&format!(
-        r#"<button class="branch" data-branches title="{title}">⑂ {} ▾</button>"#,
-        esc(input.branch),
-        title = esc(s.branches)
-    ));
-    out.push_str(r#"<div id="branch-menu" class="branch-menu" hidden>"#);
+/// The local branches of the repository.
+fn render_branch_menu(input: &RenderInput<'_>) -> String {
+    let mut out = String::new();
     for branch in input.branches {
         out.push_str(&format!(
             r#"<button class="{class}" data-act="switch-branch" data-value="{value}">{}</button>"#,
@@ -646,77 +784,47 @@ pub fn render(input: &RenderInput<'_>) -> String {
             value = esc(branch)
         ));
     }
-    out.push_str("</div></div><span class=\"spacer\"></span>");
-    out.push_str(&format!(
-        r#"<div class="bgroup"><button data-act="pull">↓ {}</button></div>"#,
-        esc(s.pull)
-    ));
-    out.push_str(&format!(
-        r#"<div class="bgroup"><button data-act="push">↑ {}</button></div>"#,
-        esc(s.push)
-    ));
-    out.push_str("</div>");
+    out
+}
 
-    out.push_str(&render_tabs(input));
-
-    out.push_str(r#"<div class="composer"><div class="composer-head">"#);
-    out.push_str(&format!(
-        "<span>{}</span><span title=\"{}\">{}</span>",
-        esc(s.commit_message),
-        esc(s.author),
-        esc(input.author)
-    ));
-    out.push_str("</div>");
-    out.push_str(&format!(
-        r#"<textarea id="msg" spellcheck="false" placeholder="{}" aria-label="{}">{}</textarea>"#,
-        esc(s.commit_message),
-        esc(s.commit_message),
-        esc(input.message)
-    ));
-    out.push_str("<div class=\"composer-foot\">");
-    out.push_str(&format!(
-        "<span class=\"meta\">{line} 1, {column} {col}</span>",
-        line = esc(s.line),
-        column = column,
-        col = esc(s.column)
-    ));
-    out.push_str(&format!(
-        r#"<button class="primary" data-act="commit"{disabled}>{commit} {count} {noun}</button>"#,
-        disabled = if staged == 0 { " disabled" } else { "" },
-        commit = esc(s.commit),
-        count = staged,
-        noun = esc(noun)
-    ));
-    out.push_str("</div>");
+/// The error and info boxes under the commit message.
+fn render_status(input: &RenderInput<'_>) -> String {
+    let mut out = String::new();
     if let Some(error) = input.error {
         out.push_str(&format!(r#"<div class="error">{}</div>"#, esc(error)));
     }
     if let Some(info) = input.info {
         out.push_str(&format!(r#"<div class="info">{}</div>"#, esc(info)));
     }
-    out.push_str("</div>");
+    out
+}
 
+/// The summary with the file lists, or the open file.
+fn render_content(input: &RenderInput<'_>) -> String {
     match &input.active_file {
-        Some((section, path)) => out.push_str(&render_file_tab(input, *section, path)),
+        Some((section, path)) => render_file_tab(input, *section, path),
         None => {
+            let mut out = String::new();
             if input.active_tab == "summary" {
                 out.push_str(&render_summary(input));
             }
             out.push_str(&render_group(input, Section::Working));
             out.push_str(&render_group(input, Section::Staged));
+            out
         }
     }
-    out.push_str(&render_menu(input));
+}
 
-    if !input.commands.is_empty() {
-        out.push_str(r#"<div class="cmdlog">"#);
-        out.push_str(&esc(s.git_commands));
-        for command in input.commands {
-            out.push_str(&format!("<code>{}</code>", esc(command)));
-        }
-        out.push_str("</div>");
+/// The log of the git commands that ran.
+fn render_cmdlog(input: &RenderInput<'_>) -> String {
+    if input.commands.is_empty() {
+        return String::new();
     }
-    out.push_str(SCRIPT);
+    let mut out = String::new();
+    out.push_str(&esc(input.strings.git_commands));
+    for command in input.commands {
+        out.push_str(&format!("<code>{}</code>", esc(command)));
+    }
     out
 }
 
@@ -773,22 +881,60 @@ mod tests {
         let diffs: Vec<FileDiff<'_>> = vec![];
         let branches = vec!["main".to_owned(), "master".to_owned()];
         let commands = vec!["git status --porcelain=v1 -z --untracked-files=all".to_owned()];
-        let html = render(&input(s, &entries, &diffs, &branches, &commands));
-        assert!(html.contains("⑂ master"));
-        assert!(html.contains("data-branches"));
-        assert!(html.contains("id=\"branch-menu\" class=\"branch-menu\" hidden"));
-        assert!(html.contains("data-act=\"pull\""));
-        assert!(html.contains("data-act=\"push\""));
-        assert!(html.contains(">M<"));
-        assert!(html.contains(">S<"));
-        assert!(html.contains("Commit 1 file"));
-        assert!(html.contains("git status --porcelain=v1"));
-        assert!(html.contains("data-act=\"expand\""));
-        assert!(html.contains("data-menu=\"hide-whitespace\""));
+        let regions = render_regions(&input(s, &entries, &diffs, &branches, &commands));
+        assert_eq!(regions.branch, "master");
+        assert!(regions.branch_menu.contains("data-act=\"switch-branch\""));
+        assert!(regions.tabs.contains(">M<"));
+        assert!(regions.tabs.contains(">S<"));
+        assert!(regions.commit.contains("Commit 1 file"));
+        assert!(regions.cmdlog.contains("git status --porcelain=v1"));
+        assert!(regions.content.contains("data-act=\"expand\""));
+        assert!(regions.ctx.contains("data-menu=\"hide-whitespace\""));
         assert!(
-            !html.contains("diff --git"),
+            !regions.content.contains("diff --git"),
             "no diff --git header in the view"
         );
+        let document = shell(s);
+        assert!(document.contains("data-branches"));
+        assert!(document.contains("id=\"branch-menu\""));
+        assert!(document.contains("data-act=\"pull\""));
+        assert!(document.contains("data-act=\"push\""));
+    }
+
+    #[test]
+    fn the_document_holds_no_state_so_the_frame_is_never_reloaded() {
+        let s = strings("en");
+        let document = shell(s);
+        assert_eq!(document, shell(s));
+        assert!(!document.contains("a.rs"), "the document names no file");
+        assert!(!document.contains("master"), "the document names no branch");
+        assert!(
+            document.contains("id=\"content\""),
+            "the changing parts are regions"
+        );
+    }
+
+    #[test]
+    fn every_region_the_page_updates_exists_in_the_document() {
+        let document = shell(strings("en"));
+        for id in [
+            "branch-label",
+            "branch-menu",
+            "ctx",
+            "tabs",
+            "commit-row",
+            "cursor",
+            "msg-status",
+            "content",
+            "cmdlog",
+            "composer-author",
+            "msg",
+        ] {
+            assert!(
+                document.contains(&format!("id=\"{id}\"")),
+                "the document has no region {id}"
+            );
+        }
     }
 
     #[test]
@@ -818,13 +964,13 @@ mod tests {
         let diffs = [FileDiff {
             section: Section::Working,
             path: "a.rs",
-            patch: &patches[0],
+            file: patches[0].first(),
         }];
         let branches: Vec<String> = vec![];
         let commands: Vec<String> = vec![];
         let mut data = input(s, &entries, &diffs, &branches, &commands);
         data.expanded = &expanded;
-        let html = render(&data);
+        let html = render_regions(&data).content;
         assert!(html.contains("data-act=\"stage-hunk\""));
         assert!(html.contains("data-act=\"discard-hunk\""));
         assert!(html.contains("data-act=\"stage-lines\""));
@@ -857,14 +1003,14 @@ mod tests {
         let diffs = [FileDiff {
             section: Section::Working,
             path: "a.rs",
-            patch: &patches[0],
+            file: patches[0].first(),
         }];
         let branches: Vec<String> = vec![];
         let commands: Vec<String> = vec![];
         let mut data = input(s, &entries, &diffs, &branches, &commands);
         data.active_tab = "wd:a.rs";
         data.active_file = Some((Section::Working, "a.rs".into()));
-        let html = render(&data);
+        let html = render_regions(&data).content;
         assert!(
             !html.contains("Working Directory"),
             "no summary section on a file tab"
@@ -897,8 +1043,8 @@ mod tests {
         let diffs: Vec<FileDiff<'_>> = vec![];
         let branches: Vec<String> = vec![];
         let commands: Vec<String> = vec![];
-        let html = render(&input(s, &entries, &diffs, &branches, &commands));
-        assert!(html.contains("badge-d\">D<"));
-        assert!(html.contains("data-act=\"toggle-all\""));
+        let regions = render_regions(&input(s, &entries, &diffs, &branches, &commands));
+        assert!(regions.tabs.contains("badge-d\">D<"));
+        assert!(regions.content.contains("data-act=\"toggle-all\""));
     }
 }

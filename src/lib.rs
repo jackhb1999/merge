@@ -34,6 +34,10 @@ struct State {
     command_log: Vec<String>,
     error: Option<String>,
     info: Option<String>,
+    /// Whether the page asked for the state, so the view is open.
+    view_ready: bool,
+    /// The status line of the last read.
+    status: String,
 }
 
 impl Default for State {
@@ -47,8 +51,23 @@ impl Default for State {
             command_log: Vec::new(),
             error: None,
             info: None,
+            view_ready: false,
+            status: String::new(),
         }
     }
+}
+
+/// Everything the view shows, read from the repository.
+struct Snapshot {
+    entries: Vec<Entry>,
+    branch: String,
+    branches: Vec<String>,
+    author: String,
+    included: Vec<String>,
+    active_file: Option<(Section, String)>,
+    patches: Vec<(Section, String, Patch)>,
+    /// Why the repository could not be read, if it could not.
+    failure: Option<String>,
 }
 
 #[derive(Default)]
@@ -120,7 +139,7 @@ fn run_git_action(
             if action.id == "stage-lines" && selected.is_empty() {
                 return Err(Error::Invalid(strings.select_lines_first.into()));
             }
-            let built = build_partial_patch(&patch, hunk, selected)
+            let built = build_partial_patch(&patch, 0, hunk, selected)
                 .ok_or_else(|| Error::Invalid(strings.select_lines_first.into()))?;
             let patch_action = match action.id.as_str() {
                 "stage-hunk" | "stage-lines" => PatchAction::Stage,
@@ -135,6 +154,197 @@ fn run_git_action(
 }
 
 impl Merge {
+    /// Read the repository for the view.
+    fn snapshot(&mut self, git: &mut Git<'_>) -> Snapshot {
+        let strings = i18n::strings(&host::locale());
+        let (entries, failure) = match git.status() {
+            Ok(entries) => (entries, None),
+            Err(error) => (
+                Vec::new(),
+                Some(format!("{} {error}", strings.git_unavailable)),
+            ),
+        };
+        let branch = git.branch().unwrap_or_else(|_| "(unknown)".into());
+        let branches = git.branches().unwrap_or_default();
+        let author = git.author().unwrap_or_default();
+
+        // `vcs.read`: the commit the IDE is preparing right now.
+        let mut included: Vec<String> = Vec::new();
+        if let Ok(Some(draft)) = host::pending_commit() {
+            if self.state.message.is_empty() {
+                self.state.message = draft.message;
+            }
+            included = draft
+                .changes
+                .into_iter()
+                .map(|change| change.path)
+                .collect();
+        }
+
+        self.state
+            .expanded
+            .retain(|(section, path)| find_entry(&entries, *section, path).is_some());
+
+        // A file tab shows only that file, so its diff is needed even when the
+        // file is not expanded in the Summary list.
+        let active_file = self
+            .state
+            .active_tab
+            .split_once(':')
+            .and_then(|(key, path)| {
+                Section::from_key(key).map(|section| (section, path.to_owned()))
+            })
+            .filter(|(section, path)| find_entry(&entries, *section, path).is_some());
+        let mut keys = self.state.expanded.clone();
+        if let Some(key) = &active_file
+            && !keys.contains(key)
+        {
+            keys.push(key.clone());
+        }
+        let mut patches: Vec<(Section, String, Patch)> = Vec::new();
+        for (section, path) in &keys {
+            let diff = git
+                .diff(path, *section, self.state.hide_whitespace)
+                .unwrap_or_default();
+            patches.push((*section, path.clone(), parse_patch(&diff)));
+        }
+        Snapshot {
+            entries,
+            branch,
+            branches,
+            author,
+            included,
+            active_file,
+            patches,
+            failure,
+        }
+    }
+
+    /// The parts of the view for a snapshot.
+    fn regions(&self, snapshot: &Snapshot) -> ui::Regions {
+        let file_diffs: Vec<FileDiff<'_>> = snapshot
+            .patches
+            .iter()
+            .map(|(section, path, patch)| FileDiff {
+                section: *section,
+                path: path.as_str(),
+                file: patch.first(),
+            })
+            .collect();
+        ui::render_regions(&RenderInput {
+            strings: i18n::strings(&host::locale()),
+            branch: &snapshot.branch,
+            branches: &snapshot.branches,
+            author: &snapshot.author,
+            entries: &snapshot.entries,
+            message: &self.state.message,
+            active_tab: &self.state.active_tab,
+            active_file: snapshot.active_file.clone(),
+            expanded: &self.state.expanded,
+            file_diffs: &file_diffs,
+            hide_whitespace: self.state.hide_whitespace,
+            word_wrap: self.state.word_wrap,
+            included_paths: &snapshot.included,
+            commands: &self.state.command_log,
+            error: self.state.error.as_deref(),
+            info: self.state.info.as_deref(),
+        })
+    }
+
+    /// The counts shown in the status line of the tool window.
+    fn status_line(&mut self, snapshot: &Snapshot) -> String {
+        let strings = i18n::strings(&host::locale());
+        let working = snapshot.entries.iter().filter(|e| e.working()).count();
+        let staged = snapshot.entries.iter().filter(|e| e.staged()).count();
+        format!(
+            "{} {} · {} {} · {} {}",
+            working,
+            strings.working_directory,
+            staged,
+            strings.staged_files,
+            snapshot.included.len(),
+            strings.included_in_commit
+        )
+    }
+
+    /// Send the whole state to the page.
+    ///
+    /// The document of the view never changes, so the IDE keeps the frame
+    /// instead of reloading it: the view updates in place and does not flash.
+    fn push_state(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let strings = i18n::strings(&host::locale());
+        let Some(project) = ctx.project() else {
+            let payload = serde_json::json!({
+                "t": "state",
+                "tab": self.state.active_tab.clone(),
+                "content": format!(
+                    r#"<div class="empty">{}</div>"#,
+                    ui::escape(strings.no_project)
+                ),
+            });
+            host::post_view_message(VIEW, &payload.to_string())?;
+            return Ok(());
+        };
+
+        let mut git = Git::new(&project);
+        let snapshot = self.snapshot(&mut git);
+        if let Some(failure) = &snapshot.failure {
+            self.state.error = Some(failure.clone());
+        }
+
+        // Seed the log once with the reads that built the first view. Action
+        // commands are appended afterwards and stay visible across refreshes.
+        let read_commands = std::mem::take(&mut git.commands);
+        if self.state.command_log.is_empty() {
+            self.record_commands(read_commands);
+        }
+
+        let regions = self.regions(&snapshot);
+        let payload = serde_json::json!({
+            "t": "state",
+            "tab": self.state.active_tab.clone(),
+            "branch": regions.branch,
+            "branch_menu": regions.branch_menu,
+            "ctx": regions.ctx,
+            "tabs": regions.tabs,
+            "commit": regions.commit,
+            "cursor": regions.cursor,
+            "status": regions.status,
+            "content": regions.content,
+            "cmdlog": regions.cmdlog,
+            "author": regions.author,
+            "message": self.state.message.clone(),
+        });
+        host::post_view_message(VIEW, &payload.to_string())?;
+
+        // The status line of the tool window shows the counts. Asking for a
+        // new render is safe: the document is the same, so the IDE keeps the
+        // frame and the view does not flash.
+        let status = self.status_line(&snapshot);
+        if status != self.state.status {
+            self.state.status = status;
+            host::refresh_view(VIEW);
+        }
+        Ok(())
+    }
+
+    /// Send the content of the active tab, when the user opens another file.
+    fn push_content(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let Some(project) = ctx.project() else {
+            return Ok(());
+        };
+        let mut git = Git::new(&project);
+        let snapshot = self.snapshot(&mut git);
+        let regions = self.regions(&snapshot);
+        let payload = serde_json::json!({
+            "t": "tab",
+            "key": self.state.active_tab.clone(),
+            "content": regions.content,
+        });
+        host::post_view_message(VIEW, &payload.to_string())?;
+        Ok(())
+    }
+
     fn record_commands(&mut self, commands: Vec<String>) {
         // Every git invocation is shown, including the reads behind a view.
         self.state.command_log.extend(commands);
@@ -197,7 +407,7 @@ impl Merge {
                         let file = FileDiff {
                             section,
                             path: path.as_str(),
-                            patch: &patch,
+                            file: patch.first(),
                         };
                         let html = ui::render_inline_diff(&options, &file);
                         files.push(serde_json::json!({ "path": path, "html": html }));
@@ -244,7 +454,7 @@ impl Merge {
                     let file = FileDiff {
                         section,
                         path,
-                        patch: &patch,
+                        file: patch.first(),
                     };
                     let options = ui::DiffOptions {
                         strings: i18n::strings(&host::locale()),
@@ -315,12 +525,12 @@ impl Plugin for Merge {
     fn run_command(
         &mut self,
         id: &str,
-        _ctx: &Invocation,
+        ctx: &Invocation,
         _arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
         match id {
             "refresh" => {
-                host::refresh_view(VIEW);
+                self.push_state(ctx)?;
                 Ok(Some("Merge refreshed.".into()))
             }
             "open" => {
@@ -331,12 +541,17 @@ impl Plugin for Merge {
         }
     }
 
-    fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        if !self.state.view_ready {
+            return;
+        }
         if events
             .iter()
             .any(|event| matches!(event, Event::VcsChanged(_)))
         {
-            host::refresh_view(VIEW);
+            // The state is sent to the page: the frame stays, so the view
+            // updates in place instead of flashing.
+            let _ = self.push_state(ctx);
         }
     }
 }
@@ -346,115 +561,17 @@ impl Views for Merge {
         &mut self,
         view: &str,
         _viewport: Option<Viewport>,
-        ctx: &Invocation,
+        _ctx: &Invocation,
     ) -> Result<View, Error> {
         if view != VIEW {
             return Err(Error::NotFound(format!("view {view}")));
         }
         let strings = i18n::strings(&host::locale());
-        let Some(project) = ctx.project() else {
-            return Ok(View::message(strings.no_project));
-        };
-
-        let mut git = Git::new(&project);
-        let entries = match git.status() {
-            Ok(entries) => entries,
-            Err(error) => {
-                let message = format!("{} {error}", strings.git_unavailable);
-                self.record_commands(std::mem::take(&mut git.commands));
-                return Ok(View::message(&message).status("Git is unavailable"));
-            }
-        };
-        let branch = git.branch().unwrap_or_else(|_| "(unknown)".into());
-        let branches = git.branches().unwrap_or_default();
-        let author = git.author().unwrap_or_default();
-
-        // `vcs.read`: the commit the IDE is preparing right now.
-        let mut included: Vec<String> = Vec::new();
-        if let Ok(Some(draft)) = host::pending_commit() {
-            if self.state.message.is_empty() {
-                self.state.message = draft.message;
-            }
-            included = draft
-                .changes
-                .into_iter()
-                .map(|change| change.path)
-                .collect();
-        }
-
-        self.state
-            .expanded
-            .retain(|(section, path)| find_entry(&entries, *section, path).is_some());
-
-        // A file tab shows only that file, so its diff is needed even when the
-        // file is not expanded in the Summary list.
-        let active_file = self
-            .state
-            .active_tab
-            .split_once(':')
-            .and_then(|(key, path)| {
-                Section::from_key(key).map(|section| (section, path.to_owned()))
-            })
-            .filter(|(section, path)| find_entry(&entries, *section, path).is_some());
-        let mut keys = self.state.expanded.clone();
-        if let Some(key) = &active_file
-            && !keys.contains(key)
-        {
-            keys.push(key.clone());
-        }
-        let mut patches: Vec<(Section, String, Patch)> = Vec::new();
-        for (section, path) in &keys {
-            let diff = git
-                .diff(path, *section, self.state.hide_whitespace)
-                .unwrap_or_default();
-            patches.push((*section, path.clone(), parse_patch(&diff)));
-        }
-        let file_diffs: Vec<FileDiff<'_>> = patches
-            .iter()
-            .map(|(section, path, patch)| FileDiff {
-                section: *section,
-                path: path.as_str(),
-                patch,
-            })
-            .collect();
-
-        // Seed the log once with the reads that built the first view. Action
-        // commands are appended afterwards and stay visible across refreshes.
-        let read_commands = std::mem::take(&mut git.commands);
-        if self.state.command_log.is_empty() {
-            self.record_commands(read_commands);
-        }
-
-        let html = ui::render(&RenderInput {
-            strings,
-            branch: &branch,
-            branches: &branches,
-            author: &author,
-            entries: &entries,
-            message: &self.state.message,
-            active_tab: &self.state.active_tab,
-            active_file: active_file.clone(),
-            expanded: &self.state.expanded,
-            file_diffs: &file_diffs,
-            hide_whitespace: self.state.hide_whitespace,
-            word_wrap: self.state.word_wrap,
-            included_paths: &included,
-            commands: &self.state.command_log,
-            error: self.state.error.as_deref(),
-            info: self.state.info.as_deref(),
-        });
-
-        let working = entries.iter().filter(|entry| entry.working()).count();
-        let staged = entries.iter().filter(|entry| entry.staged()).count();
-        let status = format!(
-            "{} {} · {} {} · {} {}",
-            working,
-            strings.working_directory,
-            staged,
-            strings.staged_files,
-            included.len(),
-            strings.included_in_commit
-        );
+        // The document is the same for every state of the repository: the IDE
+        // keys the frame by its document, so a changed document reloads the
+        // frame and the view flashes. The state is sent as a message instead.
+        let html = ui::shell(strings);
+        let status = self.state.status.clone();
         Ok(View::new(Body::Html(html))
             .button(Button::new("refresh", strings.refresh).icon("refresh"))
             .status(&status))
@@ -465,29 +582,38 @@ impl Views for Merge {
             return Ok(());
         }
         match event {
-            ViewEvent::Button(id) if id == "refresh" => host::refresh_view(VIEW),
+            ViewEvent::Button(id) if id == "refresh" => self.push_state(ctx)?,
             ViewEvent::Message(raw) => {
                 let Some(message) = protocol::parse(&raw) else {
                     return Ok(());
                 };
                 match message {
+                    // The frame is ready and asks for the state.
+                    Message::Ready => {
+                        self.state.view_ready = true;
+                        self.push_state(ctx)?;
+                    }
                     // Typing must not re-render: that would drop keyboard focus.
                     Message::Text(text) => self.state.message = text,
                     Message::Tab { key } => {
                         self.state.active_tab = key;
-                        host::refresh_view(VIEW);
+                        self.push_content(ctx)?;
                     }
                     Message::Select { section, path } => {
                         self.state.active_tab = format!("{}:{}", section.key(), path);
-                        host::refresh_view(VIEW);
+                        self.push_content(ctx)?;
                     }
                     Message::Action(action) => {
                         self.state.message = action.message.clone();
                         self.state.error = None;
                         self.state.info = None;
-                        // Pure view state and editor/clipboard side effects do
-                        // not need a re-render, which would flash the frame.
-                        let refresh = !matches!(
+                        if let Err(error) = self.apply_action(&action, ctx) {
+                            self.state.error = Some(error.to_string());
+                        }
+                        // Actions that only change the view are handled in the
+                        // page; the others changed the repository, so the
+                        // state is sent again instead of reloading the frame.
+                        if !matches!(
                             action.id.as_str(),
                             "branches"
                                 | "toggle-all"
@@ -495,12 +621,8 @@ impl Views for Merge {
                                 | "word-wrap"
                                 | "copy"
                                 | "open-in-editor"
-                        );
-                        if let Err(error) = self.apply_action(&action, ctx) {
-                            self.state.error = Some(error.to_string());
-                        }
-                        if refresh {
-                            host::refresh_view(VIEW);
+                        ) {
+                            self.push_state(ctx)?;
                         }
                     }
                 }
@@ -562,6 +684,20 @@ mod tests {
         }
     }
 
+    /// The last message the plugin posted to the view.
+    fn last_message(host: &MockHost, kind: &str) -> serde_json::Value {
+        let needle = format!("\"t\":\"{kind}\"");
+        let text = host
+            .view_messages()
+            .into_iter()
+            .filter(|(view, _)| view == VIEW)
+            .map(|(_, text)| text)
+            .filter(|text| text.contains(&needle))
+            .next_back()
+            .unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+    }
+
     fn action(raw: &str) -> ViewEvent {
         ViewEvent::Message(raw.into())
     }
@@ -572,18 +708,96 @@ mod tests {
         let ctx = host.invocation();
         let mut plugin = Merge::default();
         let html = html_of(plugin.render(VIEW, None, &ctx).unwrap());
-        assert!(html.contains("⑂ master"));
         assert!(html.contains("data-branches"));
         assert!(html.contains("data-act=\"pull\""));
-        assert!(html.contains("data-act=\"push\""));
-        assert!(html.contains(">M<"));
-        assert!(html.contains(">S<"));
-        assert!(html.contains("Commit 1 file"));
+        assert!(html.contains("id=\"content\""));
         assert!(
-            !html.contains("data-act=\"stage-hunk\""),
+            !html.contains("Working Directory"),
+            "the document holds no state, so the frame is never reloaded"
+        );
+
+        // The page asks for the state once it is ready.
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        let state = last_message(&host, "state");
+        for key in [
+            "tab",
+            "branch",
+            "branch_menu",
+            "ctx",
+            "tabs",
+            "commit",
+            "cursor",
+            "status",
+            "content",
+            "cmdlog",
+            "author",
+            "message",
+        ] {
+            assert!(state.get(key).is_some(), "the state has no {key}");
+        }
+        assert_eq!(state["branch"].as_str(), Some("master"));
+        assert!(state["tabs"].as_str().unwrap().contains(">M<"));
+        assert!(state["tabs"].as_str().unwrap().contains(">S<"));
+        assert!(state["commit"].as_str().unwrap().contains("Commit 1 file"));
+        assert!(
+            state["cmdlog"]
+                .as_str()
+                .unwrap()
+                .contains("git status --porcelain=v1")
+        );
+        assert!(
+            !state["content"].as_str().unwrap().contains("stage-hunk"),
             "no inline diff until expanded"
         );
-        assert!(html.contains("git status --porcelain=v1"));
+    }
+
+    #[test]
+    fn the_frame_is_never_reloaded() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        let first = html_of(plugin.render(VIEW, None, &ctx).unwrap());
+        for raw in [
+            r#"{"t":"tab","key":"wd:README.md"}"#,
+            r#"{"t":"act","id":"stage","path":"README.md","msg":""}"#,
+            r#"{"t":"act","id":"commit","msg":"ship"}"#,
+            r#"{"t":"act","id":"pull","msg":""}"#,
+        ] {
+            plugin.handle(VIEW, action(raw), &ctx).unwrap();
+        }
+        let last = html_of(plugin.render(VIEW, None, &ctx).unwrap());
+        assert_eq!(
+            first, last,
+            "the document never changes, so the IDE keeps the frame"
+        );
+    }
+
+    #[test]
+    fn typing_does_not_send_anything_and_vcs_changes_send_the_state() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"msg","v":"hello"}"#), &ctx)
+            .unwrap();
+        assert!(host.view_messages().is_empty());
+        assert_eq!(plugin.state.message, "hello");
+
+        // The view is not open yet, so nothing is sent.
+        plugin.handle_events(&[Event::VcsChanged("/project".into())], &ctx);
+        assert!(host.view_messages().is_empty());
+
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        let before = host.view_messages().len();
+        plugin.handle_events(&[Event::VcsChanged("/project".into())], &ctx);
+        assert!(
+            host.view_messages().len() > before,
+            "a change of the repository sends the new state"
+        );
     }
 
     #[test]
@@ -606,7 +820,8 @@ mod tests {
             plugin.state.expanded,
             vec![(Section::Working, "README.md".to_owned())]
         );
-        let html = html_of(plugin.render(VIEW, None, &ctx).unwrap());
+        let inline = last_message(&host, "inline");
+        let html = inline["html"].as_str().unwrap();
         assert!(html.contains("data-act=\"stage-hunk\""));
         assert!(html.contains("data-act=\"stage-lines\""));
         assert!(html.contains("class=\"dl add\""));
@@ -675,20 +890,6 @@ mod tests {
     }
 
     #[test]
-    fn typing_does_not_refresh_and_vcs_changes_do() {
-        let host = install_git_mock();
-        let ctx = host.invocation();
-        let mut plugin = Merge::default();
-        plugin
-            .handle(VIEW, action(r#"{"t":"msg","v":"hello"}"#), &ctx)
-            .unwrap();
-        assert!(host.refreshed_views().is_empty());
-        assert_eq!(plugin.state.message, "hello");
-        plugin.handle_events(&[Event::VcsChanged("/project".into())], &ctx);
-        assert_eq!(host.refreshed_views(), vec![VIEW]);
-    }
-
-    #[test]
     fn commands_reveal_and_refresh_the_view() {
         let host = install_git_mock();
         let ctx = host.invocation();
@@ -696,7 +897,10 @@ mod tests {
         plugin.run_command("open", &ctx, None).unwrap();
         assert_eq!(host.revealed_views(), vec![VIEW]);
         plugin.run_command("refresh", &ctx, None).unwrap();
-        assert_eq!(host.refreshed_views(), vec![VIEW]);
+        assert!(
+            last_message(&host, "state")["content"].is_string(),
+            "the refresh sends the state to the page"
+        );
     }
 
     #[test]
@@ -712,8 +916,17 @@ mod tests {
             }],
         }));
         let ctx = host.invocation();
-        let html = html_of(Merge::default().render(VIEW, None, &ctx).unwrap());
-        assert!(html.contains("Add index to readme"));
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        let state = last_message(&host, "state");
+        assert!(
+            state["message"]
+                .as_str()
+                .unwrap()
+                .contains("Add index to readme")
+        );
     }
 
     #[test]
@@ -724,11 +937,13 @@ mod tests {
         plugin
             .handle(VIEW, action(r#"{"t":"tab","key":"wd:README.md"}"#), &ctx)
             .unwrap();
-        let html = html_of(plugin.render(VIEW, None, &ctx).unwrap());
-        assert!(!html.contains("Working Directory"));
-        assert!(!html.contains("Staged Files"));
-        assert!(html.contains("data-act=\"stage-hunk\""));
-        assert!(html.contains("README.md"));
+        let tab = last_message(&host, "tab");
+        assert_eq!(tab["key"].as_str(), Some("wd:README.md"));
+        let content = tab["content"].as_str().unwrap();
+        assert!(!content.contains("Working Directory"));
+        assert!(!content.contains("Staged Files"));
+        assert!(content.contains("data-act=\"stage-hunk\""));
+        assert!(content.contains("README.md"));
     }
 
     #[test]
@@ -773,14 +988,17 @@ mod tests {
         ] {
             plugin.handle(VIEW, action(raw), &ctx).unwrap();
         }
-        let html = html_of(plugin.render(VIEW, None, &ctx).unwrap());
+        let log = last_message(&host, "state")["cmdlog"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         for expected in [
             "git add -- README.md",
             "git commit -m ship",
             "git pull",
             "git push",
         ] {
-            assert!(html.contains(expected), "missing command {expected}");
+            assert!(log.contains(expected), "missing command {expected}");
         }
     }
 }

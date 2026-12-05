@@ -44,6 +44,7 @@ pub struct Strings {
     pub file: &'static str,
     pub author: &'static str,
     pub toggle_all: &'static str,
+    pub no_newline_at_eof: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -84,6 +85,7 @@ const EN: Strings = Strings {
     file: "file",
     author: "Author",
     toggle_all: "Expand or collapse every file's diff in this section",
+    no_newline_at_eof: "No newline at end of file",
 };
 
 const ZH: Strings = Strings {
@@ -124,6 +126,7 @@ const ZH: Strings = Strings {
     file: "个文件",
     author: "作者",
     toggle_all: "展开或收起本区所有文件的 diff",
+    no_newline_at_eof: "文件末尾没有换行",
 };
 
 /// Pick the strings for a BCP 47 UI tag. Any Chinese tag uses `ZH`.
