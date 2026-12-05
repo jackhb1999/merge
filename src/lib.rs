@@ -439,7 +439,6 @@ impl State {
             branches: &snapshot.branches,
             author: &snapshot.author,
             entries: &snapshot.entries,
-            message: &self.message,
             active_tab: &self.active_tab,
             active_file: snapshot.active_file.clone(),
             expanded: &self.expanded,
@@ -593,7 +592,10 @@ impl State {
         self.record_commands(std::mem::take(&mut git.commands));
         outcome?;
         // The repository changed, so the files and the diffs must be read
-        // again.
+        // again. The page cache is cleared too: commit, push and pull must
+        // resend both file lists even when a group looks unchanged, otherwise
+        // committed files can stay in the staged area.
+        *sent = Sent::default();
         self.files_dirty = true;
         self.meta_dirty = true;
         self.diffs_dirty = true;
@@ -895,7 +897,6 @@ impl Merge {
             "ctx": regions.ctx,
             "tabs": regions.tabs,
             "commit": regions.commit,
-            "cursor": regions.cursor,
             "status": regions.status,
             "cmdlog": regions.cmdlog,
             "author": regions.author,
@@ -1265,7 +1266,6 @@ mod tests {
             "ctx",
             "tabs",
             "commit",
-            "cursor",
             "status",
             "cmdlog",
             "author",
@@ -1391,6 +1391,30 @@ mod tests {
                 .iter()
                 .any(|run| run.args.first().map(String::as_str) == Some("commit"))
         );
+    }
+
+    #[test]
+    fn git_actions_resend_the_file_lists() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        for id in ["commit", "push", "pull"] {
+            let before = messages(&host, "files").len();
+            let raw = format!(r#"{{"t":"act","id":"{id}","msg":"m"}}"#);
+            plugin.handle(VIEW, action(&raw), &ctx).unwrap();
+            let fresh = &messages(&host, "files")[before..];
+            assert!(
+                fresh.iter().any(|m| m["sec"].as_str() == Some("wd")),
+                "{id} must refresh the working directory"
+            );
+            assert!(
+                fresh.iter().any(|m| m["sec"].as_str() == Some("staged")),
+                "{id} must refresh the staged files"
+            );
+        }
     }
 
     #[test]

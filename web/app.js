@@ -526,7 +526,6 @@
     setHtml('ctx',d.ctx);
     setHtml('tabs',d.tabs);
     setHtml('commit-row',d.commit);
-    setHtml('cursor',d.cursor);
     setHtml('msg-status',d.status);
     setHtml('cmdlog',d.cmdlog);
     setHtml('composer-author',d.author);

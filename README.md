@@ -26,6 +26,8 @@ When you're using Sublime Merge, you're using Git. View the exact Git commands y
 3. git 操作展示 loading：动作消息带 `request`，插件在执行成功或失败后都回 `done`，页面收到 `done` 或 8 秒超时后关闭提示
 4. 文件 tab 只展示当前文件：切换到另一个文件时强制替换内容区，不再把点过的多个文件叠加；同一文件行信息变化仍原地更新，避免闪烁
 5. git 操作 loading：在内容区居中显示 Spinner 与文字，不加遮罩、不做卡片，也不拦截点击；`done` 或 8 秒超时后移除
+6. 提交、推送、拉取后刷新：仓库动作成功后清空页面发送缓存，强制重新下发工作区与暂存区文件列表；已提交的文件不再留在暂存区
+7. 去掉提交按钮旁的「行 1, 列 1」：同步移除 `cursor` 状态字段、页面节点与中英文文案
 
 
 
@@ -63,6 +65,8 @@ https://google.github.io/styleguide/rustguide.html
 | 徽章颜色 | `Entry::added()` / `badge_for()` 按 D 红、A 绿、S 蓝、M 黄着色，行与 tab 一致 |
 | diff 行窗口化 | 插件给最终 `chunk` 加 `last`；页面只把视口附近的行放入 DOM，视口外等高占位，滚动时交换；选中状态和 hunk 文本取自页面缓存，自动换行时暂时退化为完整渲染 |
 | git 操作 loading | `Action.request` 贯穿动作与 `done` 消息；成功、失败和超时都会结束 loading；提示在内容区居中显示 Spinner 与文字，无遮罩、无卡片、`role="status"` |
+| 提交/推送/拉取后刷新 | 仓库动作成功后重置 `Sent`，`commit` / `push` / `pull` 都重新下发工作区与暂存区文件列表；已提交文件从暂存区消失 |
+| 精简提交区 | 移除 `cursor` 状态字段、页面节点和 `line` / `column` 文案，提交按钮旁不再显示「行 1, 列 1」 |
 
 ## 代码结构
 

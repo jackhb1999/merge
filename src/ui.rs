@@ -32,7 +32,6 @@ pub struct RenderInput<'a> {
     pub branches: &'a [String],
     pub author: &'a str,
     pub entries: &'a [Entry],
-    pub message: &'a str,
     pub active_tab: &'a str,
     /// A file tab, when one is active: only that file's content is rendered.
     pub active_file: Option<(Section, String)>,
@@ -493,8 +492,6 @@ pub struct Regions {
     pub tabs: String,
     /// The commit button.
     pub commit: String,
-    /// The cursor position shown next to it.
-    pub cursor: String,
     /// The error box under the commit message.
     pub status: String,
     /// The groups with their files.
@@ -511,7 +508,6 @@ pub struct Regions {
 pub fn render_regions(input: &RenderInput<'_>) -> Regions {
     let s = input.strings;
     let staged = input.entries.iter().filter(|e| e.staged()).count();
-    let column = input.message.lines().last().unwrap_or("").chars().count() + 1;
     let noun = if staged == 1 { s.file } else { s.files };
     Regions {
         branch: esc(input.branch),
@@ -524,12 +520,6 @@ pub fn render_regions(input: &RenderInput<'_>) -> Regions {
             commit = esc(s.commit),
             count = staged,
             noun = esc(noun)
-        ),
-        cursor: format!(
-            "{line} 1, {column} {col}",
-            line = esc(s.line),
-            column = esc(s.column),
-            col = column
         ),
         status: render_status(input),
         groups: vec![
@@ -603,7 +593,6 @@ mod tests {
             branches,
             author: "fanjx <f@example.com>",
             entries,
-            message: "Add index",
             active_tab: "summary",
             active_file: None,
             expanded: &[],
@@ -696,7 +685,6 @@ mod tests {
             "ctx",
             "tabs",
             "commit-row",
-            "cursor",
             "msg-status",
             "content",
             "cmdlog",
