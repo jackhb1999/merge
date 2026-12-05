@@ -45,7 +45,7 @@ https://google.github.io/styleguide/rustguide.html
 | 5. 不显示 `diff --git` | diff 只渲染 hunk 内容，不显示 `diff --git` / `index` / `---` / `+++` / `@@` 头；hunk 条只有两个行号 |
 | 6. 优化界面闪烁 | 视图文档对**同一个工程是常量**：`ui::shell()` 返回一份不含任何状态、文件名、分支名的 HTML，插件与页面都无法让它变化，因此 frame 永不重建。文档里唯一的工程标识是 `data-project`（页面据此过滤别的工程的消息）。分支菜单、分组三角、行选中、上下文折叠、自动换行全部在页面内处理；插件侧通过 `post_view_message` 增量下发 `state` / `summary` / `files` / `tab` / `inline` / `chunk` / `ctx`；页面加载后回送 `ready`，插件按 0 / 250 / 1000 ms 重试补发初始状态；仅 git 状态计数真正变化时才 `refresh_view`，此时文档不变故不会闪烁 |
 | 7. 更贴切的侧边栏标识 | `icon.svg`：两条分支汇合为一个提交的图形，插件与视图均使用它 |
-| 1. 点击按钮卡顿、闪烁 | 点击**不再重建页面**：`ui::render_regions` 拆成 summary / 分组头 / 文件行 / diff 四类片段，插件按 `Sent` 记录页面已有内容，只下发**变化**的部分，页面用 `applySummary` / `applyFiles` / `setRow` / `applyInline` 局部改 DOM（滚动位置、选中行、输入焦点都不丢）。同时插件缓存 `git diff` 结果（`State::diffs`），仓库没变就不重跑 diff，也不重复发同一份 markup |
+| 1. 点击按钮卡顿、闪烁 | 点击**不再重建页面**：`ui::render_regions` 拆成分组头 / 文件行 / diff 三类片段，插件按 `Sent` 记录页面已有内容，只下发**变化**的部分，页面用 `applyFiles` / `setRow` / `applyInline` 局部改 DOM（滚动位置、选中行、输入焦点都不丢）。同时插件缓存 `git diff` 结果（`State::diffs`），仓库没变就不重跑 diff，也不重复发同一份 markup |
 | 点击时不再重复读仓库 | 仓库读取按需失效：文件列表、分支、作者、diff 都缓存着，只有「仓库变了」才重读。失效来源是插件自己的 git 动作、`vcs-changed` / `file-saved` / `files-changed` 事件和手动 Refresh。**纯视图的点击（展开文件、切 tab、折叠）不再跑任何 git 进程** |
 | 点击时不再重复渲染 diff | 每个 diff 有指纹（`Patch::fingerprint`，对行内容做 FNV-1a）：指纹没变就直接跳过，既不重新高亮渲染，也不重新下发。长文件的展开因此只付一次渲染的代价 |
 | 2. `messages are limited to 8388608 bytes` | IDE 的单条消息上限是 8 MiB（`MAX_VIEW_MESSAGE = 8 << 20`）。插件把内容拆成小片段：diff 按元素切成 `chunk`（每条 ≤ 1 MiB），文件行按 `files` 消息分片（`part` / `last`），页面顺序拼接后得到与整体一致的 DOM；同时删掉只写不读的 `data-content` 属性，行体积减半 |
@@ -53,7 +53,8 @@ https://google.github.io/styleguide/rustguide.html
 | 文件 tab 只展示文件内容 | `active_file` 存在时内容区只显示该文件：一行文件行 + 该文件的 diff（`tab` 消息 + `inline`/`chunk` 消息），不渲染 Summary、Working Directory、Staged Files 列表；tab 栏仍保留 |
 | 分组三角 = 展开/收起本区所有 diff | `toggle-all` 一次把该区所有文件加入/移出 `expanded`，随后统一走 `push_state`：分组头变化就重发该分组，展开的文件各自下发 diff；文件列表始终可见 |
 | 整文件删除显示红色 D | `Entry::deleted()` → `badge_for` 返回 `D` + `badge-d`（`--openidea-danger`），行与 tab 一致 |
-| 暂存/提交/拉取/推送等展示命令 | `Git::commands` 记录每一次 `git` 调用，`record_commands` 不再过滤任何命令；首屏记录读取命令，之后动作命令追加且不会被刷新冲掉，日志上限 16 条 |
+| 暂存/提交/拉取/推送等展示命令 | `Git::commands` 记录每一次 `git` 调用，`record_commands` 不再过滤任何命令；首屏记录读取命令，之后动作命令追加且不会被刷新冲掉，日志上限 16 条。最近一条命令**不再**在提交框下面重复成绿色提示条 |
+| 去除冗余展示 | 删掉提交框下面的「工作区 N · 暂存区 N · 已纳入提交 N」统计和已纳入路径列表（分组头与底部状态栏已经给了同样的信息），也删掉重复最近一条命令的绿色提示条；错误提示和底部完整 Git 命令日志保留。插件在 summary 消息里下发空串，让旧页面把遗留的统计框移除 |
 | Precise and Flexible | 每个 hunk 提供 Stage Hunk / Discard Hunk / Unstage Hunk；选中一行或多行后 Stage Selected Lines 用 `git apply --cached` 拆分暂存（`build_partial_patch` 与 `git add -p` 同样的变换） |
 | Sublime Highlighting | `highlight.rs` 基于扩展名的轻量词法着色（关键字、字符串、注释、数字、函数、类型），覆盖常见语言；非完整 Sublime 语法引擎 |
 | Real Git | 所有操作走 `git` 进程，视图底部显示最近执行的精确命令文本 |

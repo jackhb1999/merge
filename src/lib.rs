@@ -43,7 +43,6 @@ struct State {
     word_wrap: bool,
     command_log: Vec<String>,
     error: Option<String>,
-    info: Option<String>,
     /// The status line of the last read.
     status: String,
     /// The files of the last read, so a click does not need the status again.
@@ -77,7 +76,6 @@ impl Default for State {
             word_wrap: false,
             command_log: Vec::new(),
             error: None,
-            info: None,
             status: String::new(),
             entries: Vec::new(),
             branch: String::new(),
@@ -102,8 +100,9 @@ type GroupFiles = Vec<(String, String, bool)>;
 struct Sent {
     /// `summary` or `tab`: the mode of the content region.
     mode: Option<&'static str>,
-    /// The markup of the summary box.
-    summary: String,
+    /// Whether the empty summary was sent, so a box left by an older version
+    /// of the page is removed.
+    summary_cleared: bool,
     /// The groups: the section, the header and the files.
     groups: Vec<(Section, String, GroupFiles)>,
     /// The diffs that were sent: the section, the path, the fingerprint of the
@@ -446,10 +445,8 @@ impl State {
             expanded: &self.expanded,
             hide_whitespace: self.hide_whitespace,
             word_wrap: self.word_wrap,
-            included_paths: &snapshot.included,
             commands: &self.command_log,
             error: self.error.as_deref(),
-            info: self.info.as_deref(),
         })
     }
 
@@ -593,7 +590,6 @@ impl State {
             .ok_or_else(|| Error::Failed("Open a project first.".into()))?;
         let mut git = Git::new(&project);
         let outcome = run_git_action(&mut git, action, &self.message, self.hide_whitespace);
-        let last_command = git.commands.last().cloned();
         self.record_commands(std::mem::take(&mut git.commands));
         outcome?;
         // The repository changed, so the files and the diffs must be read
@@ -604,7 +600,6 @@ impl State {
         if action.id == "commit" {
             self.message.clear();
         }
-        self.info = last_command;
         Ok(true)
     }
 
@@ -709,12 +704,15 @@ fn push_content(
     }
     sent.mode = Some("summary");
 
-    if sent.summary != regions.summary {
-        sent.summary = regions.summary.clone();
+    // The counts and the included paths are already shown by the group
+    // headers and the status line, so the summary box is gone. An older page
+    // may still have one: tell it once to drop the element.
+    if !sent.summary_cleared {
+        sent.summary_cleared = true;
         let payload = serde_json::json!({
             "t": "summary",
             "project": root,
-            "html": regions.summary,
+            "html": "",
         });
         host::post_view_message(VIEW, &payload.to_string())?;
     }
@@ -1066,7 +1064,6 @@ impl Views for Merge {
                             let project = self.projects.entry(root.clone()).or_default();
                             project.state.message = action.message.clone();
                             project.state.error = None;
-                            project.state.info = None;
                             project.state.apply_action(&mut project.sent, &action, ctx)
                         };
                         // The actions that only change the view are handled in
@@ -1715,6 +1712,40 @@ mod tests {
         ] {
             assert!(log.contains(expected), "missing command {expected}");
         }
+    }
+
+    #[test]
+    fn the_redundant_summary_and_last_command_are_not_shown() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"stage","path":"README.md","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let state = last_message(&host, "state");
+        assert_eq!(
+            last_message(&host, "summary")["html"].as_str(),
+            Some(""),
+            "the counts and the included paths are not shown twice"
+        );
+        assert!(
+            !state["status"].as_str().unwrap().contains("git add"),
+            "the last command is not repeated under the composer"
+        );
+        assert!(
+            state["cmdlog"]
+                .as_str()
+                .unwrap()
+                .contains("git add -- README.md"),
+            "the full command log is still shown"
+        );
     }
 
     #[test]

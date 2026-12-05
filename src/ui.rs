@@ -39,10 +39,8 @@ pub struct RenderInput<'a> {
     pub expanded: &'a [(Section, String)],
     pub hide_whitespace: bool,
     pub word_wrap: bool,
-    pub included_paths: &'a [String],
     pub commands: &'a [String],
     pub error: Option<&'a str>,
-    pub info: Option<&'a str>,
 }
 
 /// The markup of one line of a diff.
@@ -289,31 +287,6 @@ fn render_tabs(input: &RenderInput<'_>) -> String {
     out
 }
 
-fn render_summary(input: &RenderInput<'_>) -> String {
-    let s = input.strings;
-    let working = input.entries.iter().filter(|e| e.working()).count();
-    let staged = input.entries.iter().filter(|e| e.staged()).count();
-    let mut out = String::from(r#"<div class="summary">"#);
-    out.push_str(&format!(
-        "{} <b>{}</b> &middot; {} <b>{}</b> &middot; {} <b>{}</b>",
-        esc(s.working_directory),
-        working,
-        esc(s.staged_files),
-        staged,
-        esc(s.included_in_commit),
-        input.included_paths.len()
-    ));
-    if !input.included_paths.is_empty() {
-        out.push_str("<ul>");
-        for path in input.included_paths {
-            out.push_str(&format!("<li>{}</li>", esc(path)));
-        }
-        out.push_str("</ul>");
-    }
-    out.push_str("</div>");
-    out
-}
-
 fn entries_in<'a>(input: &RenderInput<'a>, section: Section) -> Vec<&'a Entry> {
     input
         .entries
@@ -517,10 +490,8 @@ pub struct Regions {
     pub commit: String,
     /// The cursor position shown next to it.
     pub cursor: String,
-    /// The error and info boxes.
+    /// The error box under the commit message.
     pub status: String,
-    /// The box above the groups.
-    pub summary: String,
     /// The groups with their files.
     pub groups: Vec<Group>,
     /// The file a tab shows, when a tab is open.
@@ -556,7 +527,6 @@ pub fn render_regions(input: &RenderInput<'_>) -> Regions {
             col = column
         ),
         status: render_status(input),
-        summary: render_summary(input),
         groups: vec![
             render_group(input, Section::Working),
             render_group(input, Section::Staged),
@@ -588,16 +558,13 @@ fn render_branch_menu(input: &RenderInput<'_>) -> String {
     out
 }
 
-/// The error and info boxes under the commit message.
+/// The error box under the commit message. The last git command is shown in
+/// the command log, so it is not repeated here.
 fn render_status(input: &RenderInput<'_>) -> String {
-    let mut out = String::new();
-    if let Some(error) = input.error {
-        out.push_str(&format!(r#"<div class="error">{}</div>"#, esc(error)));
+    match input.error {
+        Some(error) => format!(r#"<div class="error">{}</div>"#, esc(error)),
+        None => String::new(),
     }
-    if let Some(info) = input.info {
-        out.push_str(&format!(r#"<div class="info">{}</div>"#, esc(info)));
-    }
-    out
 }
 
 /// The log of the git commands that ran.
@@ -637,10 +604,8 @@ mod tests {
             expanded: &[],
             hide_whitespace: false,
             word_wrap: false,
-            included_paths: &[],
             commands,
             error: None,
-            info: None,
         }
     }
 
@@ -738,6 +703,20 @@ mod tests {
                 "the document has no region {id}"
             );
         }
+    }
+
+    #[test]
+    fn errors_are_shown_but_the_last_command_is_not_repeated() {
+        let s = strings("en");
+        let commands = vec!["git add -- a.rs".to_owned()];
+        let mut data = input(s, &[], &[], &commands);
+        data.error = Some("boom");
+        let regions = render_regions(&data);
+        assert!(regions.status.contains("boom"));
+        assert!(
+            !regions.status.contains("git add"),
+            "the command belongs to the command log, not to the status box"
+        );
     }
 
     #[test]

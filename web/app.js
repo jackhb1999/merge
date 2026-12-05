@@ -157,6 +157,11 @@
   function applySummary(html){
     resetContent('summary');
     var el=content.querySelector('.summary');
+    if(!html){
+      // The counts are shown by the group headers and the status line.
+      if(el && el.parentNode){ el.parentNode.removeChild(el); }
+      return;
+    }
     if(!el){
       el=document.createElement('div');
       el.className='summary';
