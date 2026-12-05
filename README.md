@@ -20,17 +20,6 @@ When you're using Sublime Merge, you're using Git. View the exact Git commands y
 
 支持中英文
 
-# 细节问题（已实现）
-1. 标识颜色：整文件删除显示红色 D，整文件新增显示绿色 A，暂存显示蓝色 S，工作区修改显示黄色 M
-2. Html 内部做 diff 行窗口化：长 diff 只在视口附近保留真实行，视口外换成等高占位，滚动时换入换出；行选中与 hunk 操作跨窗口保留；最后一个 `chunk` 带 `last` 标记
-3. git 操作展示 loading：动作消息带 `request`，插件在执行成功或失败后都回 `done`，页面收到 `done` 或 8 秒超时后关闭提示
-4. 文件 tab 只展示当前文件：切换到另一个文件时强制替换内容区，不再把点过的多个文件叠加；同一文件行信息变化仍原地更新，避免闪烁
-5. git 操作 loading：在内容区居中显示 Spinner 与文字，不加遮罩、不做卡片，也不拦截点击；`done` 或 8 秒超时后移除
-6. 提交、推送、拉取后刷新：仓库动作成功后清空页面发送缓存，强制重新下发工作区与暂存区文件列表；已提交的文件不再留在暂存区
-7. 去掉提交按钮旁的「行 1, 列 1」：同步移除 `cursor` 状态字段、页面节点与中英文文案
-
-
-
 
 # 代码规范：
 https://google.github.io/styleguide/rustguide.html
@@ -111,3 +100,98 @@ openidea-plugin link
 其中 `src/git.rs` 的一组测试会在 `target/merge-git-tests/` 下建临时仓库并调用**真实 git**，
 直接比对索引里的字节，覆盖：末尾换行缺失（单侧 / 双侧）、CRLF 文件、只选中 hunk 的一部分、
 以及看起来像文件头的行。运行这些测试需要本机有 `git`。
+
+
+
+
+# TODO问题
+* 对于一个文件下多个git工程文件的适配
+
+
+
+
+# 优化
+所有 git 操作都走 process:git 跑真实 git 子进程，且“每次动作成功后清空缓存、强制重新下发工作区/暂存区文件列表”。对照 OpenIDEA 的插件运行时模型，「卡」的根源基本能锁定。
+
+一、先说为什么会卡（这是关键，决定怎么改）
+
+OpenIDEA 的 1.x API 是纯同步的，几个硬约束直接解释了“慢”和“卡住不动”的体感：
+
+1. 插件是单 actor 线程，调用不并发。每次 git status/diff/push 的 host 调用都会阻塞这个插件实例，直到 git 进程返回。返回前视图收不到任何新状态 → 你点一下按钮、界面就“顿”在那，直到命令跑完。
+2. 每次操作都 fork 一个 git 子进程。进程 spawn（尤其 Windows）本就贵；如果一次刷新里跑了 status + for-each-ref + 每个文件一次 diff，就是 N 次 fork+exec 串行叠加。
+3. 动作后全量重读。README 写“commit/push/pull 成功后清空发送缓存，强制重新下发工作区与暂存区列表”——等于每次都重跑 git status+diff，大仓库/冷 index 时特别慢。
+4. 有硬性时间预算：普通命令/事件调用 5 秒墙钟上限，tasks.begin 开的任务才有 60 秒。git push/pull 走网络，一旦超过 5s，实例会被直接判超时重启——这正是“push/pull 卡住甚至失败”的原因。
+5. 好消息：插件跑在自己独立线程，不是 IDE UI 线程，所以不会冻结整个 IDE，只是这个面板自己不刷新。
+
+二、按收益排序的优化方案
+
+① 把网络类操作（push / pull / fetch）挪到 tasks API —— 收益最大
+
+这是当前最可能“卡死”的点。这些命令走网络，必须放到 tasks world 里跑，拿 60s 预算 + 进度上报 + 可取消，调用立即返回、后台跑完再 post_view_message 推结果：
+// 现在：handle 里直接 process::run("git push") → 同步阻塞，>5s 就超时
+// 改法：
+let task = host::tasks_begin("Pushing…", /* cancellable */ true)?;
+// 在任务预算内跑 git，周期性 report_progress / check_cancelled
+host::tasks_report(&task, 0.5, "negotiating…")?;
+let out = host::process_run("git", &["push"])?;   // 隔离在 60s 预算里
+host::tasks_report(&task, 1.0, "done")?;
+host::post_view_message("merge", &done_msg(out))?;
+
+
+tasks 就是官方给“Long-running work with a progress indicator and a longer time budget”的接口，正好治这个病。
+
+② 减 fork：能合的 git 调用合并，只读状态尽量走 host vcs API
+
+• git status --porcelain=v1 -z --untracked-files=all 你们已经是一次调用拿全量，保持；别再按文件循环跑 status。
+
+• diff 不要“每展开一个文件跑一次 git diff -- <path>”。改成一次 git diff（工作区）+ 一次 git diff --cached（暂存区）拿全量 patch，在 Rust 侧按路径切分缓存，render_inline 直接从缓存取。文件多时这能把 N 次 spawn 降到 1~2 次。
+
+• 只读信息优先用 host vcs.wit（status / diff / log / blame） 而不是自己 spawn git：它是原生 Rust（ide-vcs crate），省掉进程 spawn，且可能命中宿主缓存；同时不用吃 process:git 这个高风险授权。
+
+• 暂存区 diff 直接用 host::pending_commit()（vcs.read，API 1.3），一次调用拿到“此刻会提交什么”的逐文件 diff，替代自己跑 git diff --cached。
+
+③ 别“动作后全量重读”，改增量失效
+
+现在“成功后清空缓存强制全量重下发”太重。改成：
+
+• 动作只改了已知几个路径 → 只重读这几个文件的 status/diff，增量 post_view_message 更新对应行，不重建整个文件列表；
+
+• 靠 vcs-changed 事件（你们已经订阅了）做兜底失效，而不是每次动作都无条件全刷；
+
+• 全量重读只在真正需要时（branch switch、pull 后）触发。
+
+配合你们已有的“shell 恒定、文档不变、只推增量”架构，这一步能把每次点击的耗时从“秒级全量”压到“毫秒级局部”。
+
+④ 给 diff 设上限 + 高亮别阻塞
+
+• 超大文件 / 超大 diff：限制单文件 diff 字节数，超了只回概要 + “在编辑器打开”，避免解析几十 MB 卡住 render。
+
+• highlight.rs 的词法着色对超长行做截断保护，别让 O(n²) 的字符串拼接拖慢。
+
+• 你们 web 侧已做行窗口化（只渲染视口附近行），这是对的，保持。
+
+⑤ 利用可观测性先定位，别盲调
+
+OpenIDEA 在 Settings › Plugins 会显示 p95 调用延迟、激活次数、超时。先跑一轮，看是 git status 慢、还是 diff 慢、还是 push 慢——用数据决定先优化哪条，比猜高效得多。
+
+三、优先级建议
+
+优化项 收益 成本 建议
+
+push/pull/fetch 走 tasks 高（治卡死/超时） 中 先做
+
+diff 合并成 1~2 次 + 缓存 高（减 fork） 中 紧随
+
+只读走 host vcs / pending_commit 中高 中 一并
+
+动作后改增量失效 中 中 迭代
+
+diff 大小上限 / 高亮保护 中（防病态用例） 低 顺手
+
+用 p95 延迟先定位 — 低 第一步
+
+四、一句现实提醒
+
+彻底“不阻塞”要等 API 2.0 的 WASI async 组件，1.x 就这同步模型，绕不开。 所以 1.x 的正确姿势是：别让任何单次调用靠近 5s——网络操作进 tasks，纯 git 读取减 fork + 走 host vcs + 增量，卡的问题基本就能解决。
+
+需要的话，我可以基于你 README 里 src/git.rs、src/lib.rs 的动作分发结构，把“push/pull 迁到 tasks + diff 合并缓存 + 动作后增量失效”写成一版可直接 cargo build 的改动骨架。要我继续吗？
