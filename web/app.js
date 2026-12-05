@@ -7,22 +7,104 @@
   var mode=null;
   var groups={};
   var pending={};
+  var loading=document.getElementById('loading');
+  var waiting={};
+  var requestNo=0;
+  // Only the rows near the viewport stay in the DOM. The rest are replaced
+  // by equal-height holes, so a long diff does not create thousands of nodes.
+  var ROW_HEIGHT=18;
+  var WINDOW_PAD=600;
+  var raf=window.requestAnimationFrame||function(fn){ return setTimeout(fn,16); };
+  var windowQueued=false;
+  // Actions that only change the page: the plugin answers them at once.
+  var VIEW_ACTIONS={expand:1,'toggle-all':1,'word-wrap':1,copy:1,'open-in-editor':1,branches:1,'expand-ctx':1};
   // The project this page shows. The messages of the IDE go to every window,
   // so the ones of another project are dropped.
   var project=document.body?document.body.getAttribute('data-project'):'';
   function send(o){ if(window.openidea && typeof openidea.postMessage==='function'){ openidea.postMessage(JSON.stringify(o)); } }
+  function endLoading(request){
+    var timer=waiting[request];
+    if(timer){ clearTimeout(timer); delete waiting[request]; }
+    if(loading && !Object.keys(waiting).length){ loading.hidden=true; }
+  }
+  function sendAction(d){
+    if(!VIEW_ACTIONS[d.id]){
+      var request='r'+(++requestNo);
+      d.request=request;
+      // A lost answer must not leave the page stuck.
+      waiting[request]=setTimeout(function(){ endLoading(request); },8000);
+      if(loading){ loading.hidden=false; }
+    }
+    send(d);
+  }
   function setHtml(id,html){ var el=document.getElementById(id); if(el && html!==null && html!==undefined){ el.innerHTML=html; } }
   function hideMenu(){ if(menu){ menu.hidden=true; } }
-  function selectedLines(hunk){ return Array.from(hunk.querySelectorAll('.dl.selected')).map(function(el){ return Number(el.getAttribute('data-line')); }); }
+  function hunkIndex(hunk){
+    var b=hunk.querySelector('[data-hunk]');
+    return b?Number(b.getAttribute('data-hunk')):-1;
+  }
+  function virtualState(hunk){
+    var box=hunk.closest('.inline');
+    return box && box._vl ? box._vl : null;
+  }
+  function selectedLines(hunk){
+    var state=virtualState(hunk);
+    if(state){
+      var index=hunkIndex(hunk);
+      var lines=[];
+      for(var key in state.selected){
+        if(state.selected[key]){
+          var parts=key.split(':');
+          if(Number(parts[0])===index && parts[1]!==''){ lines.push(Number(parts[1])); }
+        }
+      }
+      return lines.sort(function(a,b){ return a-b; });
+    }
+    return Array.from(hunk.querySelectorAll('.dl.selected')).map(function(el){ return Number(el.getAttribute('data-line')); });
+  }
+  function hunkText(hunk){
+    var state=virtualState(hunk);
+    if(state){
+      var index=hunkIndex(hunk);
+      var lines=[];
+      state.diffs.forEach(function(v){
+        v.items.forEach(function(it){
+          if(it.row && it.hunk===index && it.text!==null){ lines.push(it.text); }
+        });
+      });
+      return lines.join('\n');
+    }
+    return Array.from(hunk.querySelectorAll('.dl .tx')).map(function(el){ return el.textContent; }).join('\n');
+  }
   function fileInfo(el){ var f=el.closest('[data-file-sec]'); return f?{path:f.getAttribute('data-file-path'),sec:f.getAttribute('data-file-sec')}:{path:null,sec:null}; }
   function handleMenu(id){
     if(id==='select-all'){
-      if(ctxTarget){ ctxTarget.closest('.hunk').querySelectorAll('.dl').forEach(function(el){ el.classList.add('selected'); }); }
+      if(ctxTarget){
+        var h=ctxTarget.closest('.hunk');
+        var state=virtualState(h);
+        if(state){
+          var index=hunkIndex(h);
+          for(var key in state.selected){
+            if(Number(key.split(':')[0])===index){ state.selected[key]=true; }
+          }
+          h.querySelectorAll('.dl').forEach(function(el){
+            if(Number(el.getAttribute('data-hunk'))===index){ el.classList.add('selected'); }
+          });
+        } else {
+          h.querySelectorAll('.dl').forEach(function(el){ el.classList.add('selected'); });
+        }
+      }
       return;
     }
     if(id==='word-wrap'){
-      document.querySelectorAll('.diff').forEach(function(el){ el.classList.toggle('wrap'); });
-      send({t:'act',id:'word-wrap',msg:msg?msg.value:''});
+      var first=document.querySelector('.diff');
+      var wrap=first?!first.classList.contains('wrap'):false;
+      // Fixed row heights are only valid without wrapping: restore the rows
+      // before the lines can grow, and window them again when wrapping stops.
+      if(wrap){ unvirtualizeAll(); }
+      document.querySelectorAll('.diff').forEach(function(el){ el.classList.toggle('wrap',wrap); });
+      if(!wrap){ virtualizeAll(); }
+      sendAction({t:'act',id:'word-wrap',msg:msg?msg.value:''});
       return;
     }
     var d={t:'act',id:id,msg:msg?msg.value:''};
@@ -31,7 +113,7 @@
       d.line=Number(ctxTarget.getAttribute('data-line-no')||0);
       d.text=ctxTarget.querySelector('.tx')?ctxTarget.querySelector('.tx').textContent:'';
     }
-    send(d);
+    sendAction(d);
   }
   document.addEventListener('click',function(e){
     var br=e.target.closest('[data-branches]');
@@ -52,9 +134,9 @@
       if(d.id==='copy-hunk'){
         var h=b.closest('.hunk');
         d.id='copy';
-        d.text=Array.from(h.querySelectorAll('.dl .tx')).map(function(el){ return el.textContent; }).join('\n');
+        d.text=hunkText(h);
       }
-      send(d); hideMenu(); return;
+      sendAction(d); hideMenu(); return;
     }
     var ec=e.target.closest('[data-expand-ctx]');
     if(ec){
@@ -63,10 +145,11 @@
       if(!block.innerHTML){
         // The unchanged lines are not sent with the diff: the plugin sends
         // them when the block is opened.
-        send({t:'act',id:'expand-ctx',sec:ec.getAttribute('data-sec'),path:ec.getAttribute('data-path'),hunk:Number(ec.getAttribute('data-hunk')),from:Number(ec.getAttribute('data-from')),to:Number(ec.getAttribute('data-to'))});
+        sendAction({t:'act',id:'expand-ctx',sec:ec.getAttribute('data-sec'),path:ec.getAttribute('data-path'),hunk:Number(ec.getAttribute('data-hunk')),from:Number(ec.getAttribute('data-from')),to:Number(ec.getAttribute('data-to'))});
         return;
       }
       block.hidden=!block.hidden;
+      remeasureBox(block.closest('.inline'));
       return;
     }
     var row=e.target.closest('[data-select]');
@@ -74,7 +157,14 @@
     var tab=e.target.closest('[data-tab]');
     if(tab){ send({t:'tab',key:tab.getAttribute('data-tab')}); return; }
     var dl=e.target.closest('.dl');
-    if(dl){ dl.classList.toggle('selected'); hideMenu(); return; }
+    if(dl){
+      var diff=dl.closest('.diff');
+      var state=diff && diff._vl;
+      var key=dl.getAttribute('data-vl-key');
+      if(state && key){ state.selected[key]=!state.selected[key]; }
+      dl.classList.toggle('selected');
+      hideMenu(); return;
+    }
     hideMenu();
   });
   document.addEventListener('contextmenu',function(e){
@@ -224,12 +314,188 @@
     var box=inlineBox(sec,path);
     if(!box){ return; }
     box.innerHTML='';
+    delete box._vl;
+    box._selected={};
     box.hidden=!open;
   }
-  function applyChunk(sec,path,html){
+  function applyChunk(sec,path,html,last){
     var box=inlineBox(sec,path);
     if(!box){ return; }
     box.insertAdjacentHTML('beforeend',html);
+    // The plugin marks the final chunk: only then is the diff complete.
+    if(last){ virtualizeBox(box); }
+  }
+  function makeHole(item){
+    var hole=document.createElement('div');
+    hole.className='dl-hole';
+    hole.setAttribute('aria-hidden','true');
+    hole.style.height=item.height+'px';
+    return hole;
+  }
+  function makeRow(item,state){
+    var tmp=document.createElement('div');
+    tmp.innerHTML=item.html;
+    var row=tmp.firstElementChild;
+    if(row){
+      row.setAttribute('data-vl-key',item.key);
+      if(state.selected[item.key]){ row.classList.add('selected'); }
+    }
+    return row;
+  }
+  function measureItems(state){
+    state.offsets=[];
+    var total=0;
+    for(var i=0;i<state.items.length;i++){
+      var it=state.items[i];
+      if(!it.row && it.el){
+        var lines=it.el.classList.contains('ctx-lines')?it.el.querySelectorAll('.dl').length:0;
+        it.height=it.el.offsetHeight||lines*ROW_HEIGHT||0;
+      }
+      state.offsets.push(total);
+      total+=it.height||0;
+    }
+    state.total=total;
+  }
+  function showRows(state,first,last){
+    for(var i=0;i<state.items.length;i++){
+      var it=state.items[i];
+      if(!it.row){ continue; }
+      var want=i>=first && i<=last;
+      if(want && !it.el){
+        var row=makeRow(it,state);
+        if(row && it.hole && it.hole.parentNode===state.host){
+          state.host.replaceChild(row,it.hole);
+          it.el=row; it.hole=null;
+        }
+      } else if(!want && it.el){
+        if(it.el.classList.contains('selected')){ state.selected[it.key]=true; }
+        var hole=makeHole(it);
+        if(it.el.parentNode===state.host){
+          state.host.replaceChild(hole,it.el);
+          it.hole=hole; it.el=null;
+        }
+      }
+    }
+  }
+  function refreshWindows(){
+    var boxes=content.querySelectorAll('.inline');
+    for(var b=0;b<boxes.length;b++){
+      var box=boxes[b];
+      if(!box._vl){ continue; }
+      for(var d=0;d<box._vl.diffs.length;d++){
+        var state=box._vl.diffs[d];
+        if(state.diff.classList.contains('wrap')){ continue; }
+        var rect=state.diff.getBoundingClientRect();
+        var top=rect.top||0;
+        var viewTop=0, viewBottom=window.innerHeight||600;
+        // Convert the viewport (plus a small cushion) into offsets inside
+        // this diff, so scrolling only swaps the rows close to the view.
+        var from=viewTop-top-WINDOW_PAD, to=viewBottom-top+WINDOW_PAD;
+        var first=-1,last=-1;
+        for(var i=0;i<state.items.length;i++){
+          var it=state.items[i];
+          var start=state.offsets[i]||0;
+          if(start+(it.height||0)>from && start<to){
+            if(first<0){ first=i; }
+            last=i;
+          }
+        }
+        if(first!==state.first || last!==state.last){
+          showRows(state,first,last);
+          state.first=first; state.last=last;
+        }
+      }
+    }
+  }
+  function queueWindows(){
+    if(windowQueued){ return; }
+    windowQueued=true;
+    raf(function(){ windowQueued=false; refreshWindows(); });
+  }
+  function virtualizeBox(box){
+    // A box whose diffs were all wrapped has no window state to keep.
+    if(box && box._vl && !box._vl.diffs.length && !box.hidden){ delete box._vl; }
+    if(!box || box._vl || box.hidden){ return; }
+    var diffs=box.querySelectorAll('.diff');
+    if(!diffs.length){ return; }
+    box._selected=box._selected||{};
+    var vl={diffs:[],selected:box._selected};
+    for(var i=0;i<diffs.length;i++){
+      var diff=diffs[i];
+      if(diff.classList.contains('wrap')){ continue; }
+      var host=document.createElement('div');
+      host.className='vl';
+      while(diff.firstChild){ host.appendChild(diff.firstChild); }
+      diff.appendChild(host);
+      var items=[];
+      var children=Array.from(host.children);
+      var widest=null,longest=-1;
+      for(var j=0;j<children.length;j++){
+        var el=children[j];
+        if(el.classList && el.classList.contains('dl')){
+          var line=el.getAttribute('data-line');
+          var hunk=el.getAttribute('data-hunk');
+          var tx=el.querySelector('.tx');
+          var key=(hunk||'')+':'+(line===null?j:line);
+          el.setAttribute('data-vl-key',key);
+          var item={row:true,html:el.outerHTML,el:el,hole:null,height:ROW_HEIGHT,key:key,line:line===null?null:Number(line),hunk:hunk===null?null:Number(hunk),text:tx?tx.textContent:''};
+          if(el.classList.contains('selected')){ vl.selected[key]=true; }
+          if(item.text.length>longest){ longest=item.text.length; widest=item; }
+          items.push(item);
+        } else {
+          items.push({row:false,el:el,height:el.offsetHeight||0});
+        }
+      }
+      var state={diff:diff,host:host,items:items,offsets:[],total:0,first:-1,last:-1,selected:vl.selected};
+      measureItems(state);
+      // One hidden copy of the widest row keeps the horizontal scroll width.
+      if(widest){
+        var sizer=document.createElement('div');
+        sizer.className='vl-sizer';
+        sizer.setAttribute('aria-hidden','true');
+        sizer.innerHTML=widest.html;
+        host.appendChild(sizer);
+      }
+      diff._vl=state;
+      vl.diffs.push(state);
+    }
+    box._vl=vl;
+    refreshWindows();
+  }
+  function remeasureBox(box){
+    if(!box || !box._vl){ return; }
+    box._vl.diffs.forEach(measureItems);
+    refreshWindows();
+  }
+  function virtualizeAll(){
+    var boxes=content.querySelectorAll('.inline');
+    for(var i=0;i<boxes.length;i++){ virtualizeBox(boxes[i]); }
+  }
+  function unvirtualizeAll(){
+    var boxes=content.querySelectorAll('.inline');
+    for(var b=0;b<boxes.length;b++){
+      var box=boxes[b];
+      var vl=box._vl;
+      if(!vl){ continue; }
+      for(var d=0;d<vl.diffs.length;d++){
+        var state=vl.diffs[d];
+        for(var i=0;i<state.items.length;i++){
+          var it=state.items[i];
+          if(it.row && it.hole){
+            var row=makeRow(it,state);
+            if(row && it.hole.parentNode===state.host){ state.host.replaceChild(row,it.hole); }
+            it.el=row; it.hole=null;
+          }
+        }
+        for(var c=state.host.children.length-1;c>=0;c--){
+          if(state.host.children[c].classList.contains('vl-sizer')){ state.host.removeChild(state.host.children[c]); }
+        }
+        while(state.host.firstChild){ state.diff.appendChild(state.host.firstChild); }
+        state.diff.removeChild(state.host);
+        delete state.diff._vl;
+      }
+      delete box._vl;
+    }
   }
   function applyCtx(sec,path,from,to,html){
     var box=inlineBox(sec,path);
@@ -240,6 +506,7 @@
       if(Number(b.getAttribute('data-from'))===from && Number(b.getAttribute('data-to'))===to){
         b.innerHTML=html;
         b.hidden=false;
+        remeasureBox(box);
         return;
       }
     }
@@ -274,10 +541,13 @@
       if(d.t==='files'){ applyFiles(d.sec,d.head,d.items||[],d.last!==false); return; }
       if(d.t==='tab'){ applyTab(d.key,d.sec,d.path,d.row); return; }
       if(d.t==='inline'){ applyInline(d.sec,d.path,d.open); return; }
-      if(d.t==='chunk'){ applyChunk(d.sec,d.path,d.html); return; }
+      if(d.t==='chunk'){ applyChunk(d.sec,d.path,d.html,d.last===true); return; }
+      if(d.t==='done'){ endLoading(d.request); return; }
       if(d.t==='ctx'){ applyCtx(d.sec,d.path,Number(d.from),Number(d.to),d.html); return; }
     });
   }
+  window.addEventListener('scroll',queueWindows,true);
+  window.addEventListener('resize',queueWindows);
   // The plugin answers with the whole state. The document is the same every
   // time, so the frame is never reloaded and the view never flashes.
   function requestState(){ if(!acked){ send({t:'ready'}); } }

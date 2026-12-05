@@ -826,13 +826,17 @@ fn push_inlines(
             "open": true,
         });
         host::post_view_message(VIEW, &payload.to_string())?;
-        for chunk in ui::pack_chunks(fragments, MESSAGE_LIMIT) {
+        let chunks = ui::pack_chunks(fragments, MESSAGE_LIMIT);
+        let total = chunks.len();
+        for (part, chunk) in chunks.into_iter().enumerate() {
             let payload = serde_json::json!({
                 "t": "chunk",
                 "project": root,
                 "sec": section.key(),
                 "path": path,
                 "html": chunk,
+                "part": part,
+                "last": part + 1 == total,
             });
             host::post_view_message(VIEW, &payload.to_string())?;
         }
@@ -1057,6 +1061,7 @@ impl Views for Merge {
                         self.push_state(ctx)?;
                     }
                     Message::Action(action) => {
+                        let request = action.request.clone();
                         let Some(root) = self.focus(ctx) else {
                             return Ok(());
                         };
@@ -1078,9 +1083,22 @@ impl Views for Merge {
                                 true
                             }
                         };
-                        if needs_state {
-                            self.push_state(ctx)?;
+                        let pushed = if needs_state {
+                            self.push_state(ctx)
+                        } else {
+                            Ok(())
+                        };
+                        // The page waits for git: tell it when the action is
+                        // over, also when it failed.
+                        if let Some(request) = request {
+                            let payload = serde_json::json!({
+                                "t": "done",
+                                "project": root,
+                                "request": request,
+                            });
+                            let _ = host::post_view_message(VIEW, &payload.to_string());
                         }
+                        pushed?;
                     }
                 }
             }
@@ -1543,6 +1561,20 @@ mod tests {
                 "every message fits the size the IDE allows"
             );
         }
+        let parts = messages(&host, "chunk");
+        let total = parts.len();
+        for (index, chunk) in parts.iter().enumerate() {
+            assert_eq!(
+                chunk["part"].as_u64(),
+                Some(index as u64),
+                "the chunks keep their order"
+            );
+            assert_eq!(
+                chunk["last"].as_bool(),
+                Some(index + 1 == total),
+                "only the final chunk closes the diff"
+            );
+        }
         let html: String = messages(&host, "chunk")
             .iter()
             .map(|chunk| chunk["html"].as_str().unwrap_or_default().to_owned())
@@ -1712,6 +1744,42 @@ mod tests {
         ] {
             assert!(log.contains(expected), "missing command {expected}");
         }
+    }
+
+    #[test]
+    fn a_git_action_reports_when_it_is_done() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"stage","path":"README.md","request":"r1","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let done = last_message(&host, "done");
+        assert_eq!(done["request"].as_str(), Some("r1"));
+        assert_eq!(done["project"].as_str(), Some("/project"));
+    }
+
+    #[test]
+    fn a_failed_action_also_reports_done() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"stage-hunk","request":"r2","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        assert!(
+            state_of(&plugin).error.is_some(),
+            "the error is still shown in the page"
+        );
+        assert_eq!(last_message(&host, "done")["request"].as_str(), Some("r2"));
     }
 
     #[test]

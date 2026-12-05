@@ -28,14 +28,6 @@ impl Section {
             _ => None,
         }
     }
-
-    /// The badge shown before the file and its tab.
-    pub fn badge(self) -> &'static str {
-        match self {
-            Section::Working => "M",
-            Section::Staged => "S",
-        }
-    }
 }
 
 /// One record of `git status --porcelain=v1 -z`.
@@ -64,6 +56,11 @@ impl Entry {
 
     pub fn untracked(&self) -> bool {
         self.index == '?' && self.worktree == '?'
+    }
+
+    /// The whole file was added: staged with `A`, or still untracked.
+    pub fn added(&self) -> bool {
+        self.index == 'A' || self.worktree == 'A' || self.untracked()
     }
 
     /// The whole file was deleted, in the index or in the working tree.

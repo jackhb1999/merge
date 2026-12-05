@@ -19,7 +19,8 @@ button:disabled{opacity:.45;cursor:default}
 .tab:hover{background:var(--openidea-bg-hover,rgba(128,128,128,.1))}
 .tab.active{background:var(--openidea-bg-selected,rgba(128,128,128,.22));color:var(--openidea-fg-strong,#111)}
 .badge{display:inline-flex;align-items:center;justify-content:center;width:19px;height:19px;flex:none;border-radius:3px;font-size:11px;font-weight:700;color:var(--openidea-fg-on-accent,#fff);background:var(--openidea-warning,#e0a800)}
-.badge-s{background:var(--openidea-success,#2e7d32)}
+.badge-s{background:var(--openidea-link,#3574f0)}
+.badge-a{background:var(--openidea-success,#2e7d32)}
 .badge-d{background:var(--openidea-danger,#c62828)}
 .composer{padding:9px 10px;border-bottom:1px solid var(--openidea-border,#ccc)}
 .composer-head{display:flex;align-items:baseline;gap:10px;color:var(--openidea-fg-muted,#777);font-size:11px}
@@ -56,6 +57,11 @@ textarea:focus{outline:1px solid var(--openidea-focus-ring,#4a90e2)}
 .hunkbar button{font-size:11px;padding:2px 8px}
 .diff{font-family:var(--openidea-font-mono,monospace);font-size:12px;overflow-x:auto}
 .diff.wrap .tx{white-space:pre-wrap;word-break:break-all}
+/* Only the rows near the viewport are real DOM nodes. The holes keep their
+   height and the hidden sizer keeps the horizontal scroll width. */
+.vl{width:max-content;min-width:100%}
+.dl-hole{min-width:max-content}
+.vl-sizer{height:0;overflow:hidden;visibility:hidden;min-width:max-content}
 .dl{display:flex;min-width:max-content;line-height:1.45;cursor:pointer}
 .dl:hover{outline:1px solid var(--openidea-focus-ring,#4a90e2);outline-offset:-1px}
 .dl.selected{background:var(--openidea-bg-selected,rgba(128,128,128,.35))}
@@ -81,3 +87,6 @@ textarea:focus{outline:1px solid var(--openidea-focus-ring,#4a90e2)}
 .cmdlog{padding:7px 10px;border-top:1px solid var(--openidea-border,#ccc);color:var(--openidea-fg-muted,#777);font-size:11px}
 .cmdlog code{display:block;font-family:var(--openidea-font-mono,monospace);white-space:pre-wrap;word-break:break-all}
 #cmdlog:empty,#msg-status:empty{display:none}
+.loading{position:fixed;top:8px;right:12px;z-index:80;display:flex;align-items:center;gap:7px;padding:5px 10px;border:1px solid var(--openidea-border,#bbb);border-radius:5px;background:var(--openidea-bg-elevated,#fff);color:var(--openidea-fg-muted,#666);font-size:11px;box-shadow:0 4px 12px rgba(0,0,0,.18)}
+.loading:before{content:"";width:11px;height:11px;flex:none;border:2px solid var(--openidea-border,#ccc);border-top-color:var(--openidea-accent,#3574f0);border-radius:50%;animation:merge-spin .7s linear infinite}
+@keyframes merge-spin{to{transform:rotate(360deg)}}

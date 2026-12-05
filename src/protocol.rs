@@ -20,6 +20,8 @@ pub struct Action {
     pub lines: Vec<usize>,
     pub line: Option<u32>,
     pub text: Option<String>,
+    /// The id the page gave this request, to clear its loading indicator.
+    pub request: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,12 +36,14 @@ pub enum Message {
     /// action instead, which never changes the active tab.
     Select { section: Section, path: String },
     /// A button, hunk control or context-menu item was used.
-    Action(Action),
+    ///
+    /// Boxed to keep the smaller messages cheap to pass around.
+    Action(Box<Action>),
 }
 
 impl From<Action> for Message {
     fn from(action: Action) -> Self {
-        Message::Action(action)
+        Message::Action(Box::new(action))
     }
 }
 
@@ -81,7 +85,7 @@ pub fn parse(raw: &str) -> Option<Message> {
             section: Section::from_key(value.get("sec")?.as_str()?)?,
             path: text(&value, "path")?,
         }),
-        "act" => Some(Message::Action(Action {
+        "act" => Some(Message::Action(Box::new(Action {
             id: text(&value, "id")?,
             message: text(&value, "msg").unwrap_or_default(),
             section: value
@@ -96,7 +100,8 @@ pub fn parse(raw: &str) -> Option<Message> {
             lines: lines(&value),
             line: number::<u32>(&value, "line"),
             text: text(&value, "text"),
-        })),
+            request: text(&value, "request"),
+        }))),
         _ => None,
     }
 }
@@ -141,7 +146,7 @@ mod tests {
     #[test]
     fn parses_hunk_and_menu_fields() {
         let action = parse(
-            r#"{"t":"act","id":"stage-lines","sec":"wd","path":"a.rs","hunk":2,"lines":[1,3],"line":9,"value":"b","text":"x"}"#,
+            r#"{"t":"act","id":"stage-lines","sec":"wd","path":"a.rs","hunk":2,"lines":[1,3],"line":9,"value":"b","text":"x","request":"r7"}"#,
         );
         let Some(Message::Action(action)) = action else {
             panic!("expected an action")
@@ -152,6 +157,7 @@ mod tests {
         assert_eq!(action.value.as_deref(), Some("b"));
         assert_eq!(action.line, Some(9));
         assert_eq!(action.text.as_deref(), Some("x"));
+        assert_eq!(action.request.as_deref(), Some("r7"));
     }
 
     #[test]
@@ -161,10 +167,10 @@ mod tests {
         assert_eq!(parse(r#"{"t":"select","sec":"other","path":"a"}"#), None);
         assert_eq!(
             parse(r#"{"t":"act","id":"commit"}"#),
-            Some(Message::Action(Action {
+            Some(Message::Action(Box::new(Action {
                 id: "commit".into(),
                 ..Action::default()
-            }))
+            })))
         );
     }
 }

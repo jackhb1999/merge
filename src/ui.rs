@@ -241,14 +241,19 @@ pub fn pack_chunks(fragments: Vec<String>, limit: usize) -> Vec<String> {
     chunks
 }
 
-/// The badge letter and modifier class. A deleted file always shows a red D.
+/// The badge letter and modifier class.
+///
+/// A whole file that was added shows a green A, a deleted one a red D. A
+/// staged change shows a blue S and an unstaged one a yellow M.
 fn badge_for(entry: &Entry, section: Section) -> (&'static str, &'static str) {
     if entry.deleted() {
         ("D", " badge-d")
+    } else if entry.added() {
+        ("A", " badge-a")
     } else if section == Section::Staged {
-        (section.badge(), " badge-s")
+        ("S", " badge-s")
     } else {
-        (section.badge(), "")
+        ("M", "")
     }
 }
 
@@ -716,6 +721,72 @@ mod tests {
         assert!(
             !regions.status.contains("git add"),
             "the command belongs to the command log, not to the status box"
+        );
+    }
+
+    #[test]
+    fn badges_use_the_colour_of_the_change() {
+        let s = strings("en");
+        let entries = vec![
+            Entry {
+                path: "new.rs".into(),
+                old_path: None,
+                index: '?',
+                worktree: '?',
+            },
+            Entry {
+                path: "added.rs".into(),
+                old_path: None,
+                index: 'A',
+                worktree: ' ',
+            },
+            Entry {
+                path: "staged.rs".into(),
+                old_path: None,
+                index: 'M',
+                worktree: ' ',
+            },
+            Entry {
+                path: "dirty.rs".into(),
+                old_path: None,
+                index: ' ',
+                worktree: 'M',
+            },
+        ];
+        let branches: Vec<String> = vec![];
+        let commands: Vec<String> = vec![];
+        let regions = render_regions(&input(s, &entries, &branches, &commands));
+        let group = |section| {
+            regions
+                .groups
+                .iter()
+                .find(|group| group.section == section)
+                .expect("the group")
+        };
+        let row = |section, path: &str| {
+            group(section)
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .expect("the file")
+                .row
+                .clone()
+        };
+        assert!(
+            row(Section::Working, "new.rs").contains("badge-a\">A<"),
+            "an untracked file is a green A"
+        );
+        assert!(
+            row(Section::Working, "dirty.rs").contains("class=\"badge\">M<"),
+            "an unstaged change is a yellow M"
+        );
+        assert!(
+            row(Section::Staged, "added.rs").contains("badge-a\">A<"),
+            "a staged addition is a green A"
+        );
+        assert!(
+            row(Section::Staged, "staged.rs").contains("badge-s\">S<"),
+            "a staged change is a blue S"
         );
     }
 

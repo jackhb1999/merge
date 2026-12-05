@@ -45,6 +45,7 @@ pub struct Strings {
     pub author: &'static str,
     pub toggle_all: &'static str,
     pub no_newline_at_eof: &'static str,
+    pub loading: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -75,6 +76,7 @@ const EN: Strings = Strings {
     hide_whitespace: "Hide Whitespace Changes",
     word_wrap: "Word Wrap",
     git_commands: "Git commands",
+    loading: "Working…",
     no_project: "Open a project to see its Git changes.",
     git_unavailable: "Merge cannot read this repository:",
     select_lines_first: "Select one or more changed lines first.",
@@ -116,6 +118,7 @@ const ZH: Strings = Strings {
     hide_whitespace: "隐藏空白字符改动",
     word_wrap: "自动换行",
     git_commands: "Git 命令",
+    loading: "执行中…",
     no_project: "请先打开一个项目以查看 Git 改动。",
     git_unavailable: "Merge 无法读取该仓库：",
     select_lines_first: "请先选中一行或多行改动。",
