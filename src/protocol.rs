@@ -13,6 +13,10 @@ pub struct Action {
     pub path: Option<String>,
     pub value: Option<String>,
     pub hunk: Option<usize>,
+    /// The first line of a block of unchanged lines.
+    pub from: Option<usize>,
+    /// The line after the last line of a block of unchanged lines.
+    pub to: Option<usize>,
     pub lines: Vec<usize>,
     pub line: Option<u32>,
     pub text: Option<String>,
@@ -87,6 +91,8 @@ pub fn parse(raw: &str) -> Option<Message> {
             path: text(&value, "path"),
             value: text(&value, "value"),
             hunk: number::<usize>(&value, "hunk"),
+            from: number::<usize>(&value, "from"),
+            to: number::<usize>(&value, "to"),
             lines: lines(&value),
             line: number::<u32>(&value, "line"),
             text: text(&value, "text"),

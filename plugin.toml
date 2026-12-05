@@ -4,12 +4,12 @@ version = "0.2.2"
 description = "A precise Git commit side bar: inline diffs, line/hunk staging, branch switching, pull/push and an exact git command log."
 authors = ["jackhb1999"]
 license = "MIT"
-change-notes = "0.2.2 — A click no longer rebuilds the page: only the changed parts are sent and the page patches them, the diffs are not read again, and every message stays below the size the IDE allows."
+change-notes = "0.2.2 — A click no longer rebuilds the page: only the changed parts are sent and the page patches them, the diffs are not read again, and every message stays below the size the IDE allows. The state is kept per project, so another project no longer shows the files of the last one. The unchanged context is only sent when it is opened."
 categories = ["vcs"]
 icon = "icon.svg"
 engines.openidea = "^1.20"
 wasm = "dist/plugin.wasm"
-activation = ["on-view:merge", "on-event:vcs-changed", "on-command:*"]
+activation = ["on-view:merge", "on-event:vcs-changed", "on-event:file-saved", "on-event:files-changed", "on-command:*"]
 
 [capabilities]
 required = ["project.read", "vcs.read", "events", "process:git"]

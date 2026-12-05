@@ -162,6 +162,43 @@ impl Patch {
     pub fn first(&self) -> &PatchFile {
         self.files.first().unwrap_or(&EMPTY_FILE)
     }
+
+    /// A fingerprint of the patch.
+    ///
+    /// The plugin renders a diff only when the fingerprint changed: rendering
+    /// a big diff again is what made a click slow.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut write = |bytes: &[u8]| {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for file in &self.files {
+            for hunk in &file.hunks {
+                for line in &hunk.lines {
+                    write(&[kind_of(line.kind)]);
+                    write(&line.old_no.unwrap_or(0).to_le_bytes());
+                    write(&line.new_no.unwrap_or(0).to_le_bytes());
+                    write(&[u8::from(line.no_newline)]);
+                    write(line.content.as_bytes());
+                    write(b"\n");
+                }
+            }
+        }
+        hash
+    }
+}
+
+/// The kind of a line as a byte, for the fingerprint of a patch.
+fn kind_of(kind: DiffKind) -> u8 {
+    match kind {
+        DiffKind::Meta => 0,
+        DiffKind::Add => 1,
+        DiffKind::Remove => 2,
+        DiffKind::Context => 3,
+    }
 }
 
 struct HunkBuilder {
@@ -413,8 +450,8 @@ pub fn build_partial_patch(
     let new_file_no_newline = hunk
         .lines
         .iter()
-        .filter(|line| matches!(line.kind, DiffKind::Context | DiffKind::Add))
-        .last()
+        .rev()
+        .find(|line| matches!(line.kind, DiffKind::Context | DiffKind::Add))
         .is_some_and(|line| line.no_newline);
 
     let mut body = String::new();
