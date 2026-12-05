@@ -44,6 +44,12 @@ textarea:focus{outline:1px solid var(--openidea-focus-ring,#4a90e2)}
 .path{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .old{color:var(--openidea-fg-muted,#777);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:35%}
 .row button{font-size:11px;padding:2px 8px}
+/* A repository can have thousands of changed files: the browser skips the
+   rows that are out of the view. The placeholder keeps the scroll bar
+   honest, and a browser without `contain-intrinsic-size` keeps every row. */
+@supports (contain-intrinsic-size:auto 28px){
+  .row{content-visibility:auto;contain-intrinsic-size:auto 28px}
+}
 .hunk{margin:0 10px 10px 22px;border:1px solid var(--openidea-border,#ccc);border-radius:4px;overflow:hidden}
 .hunkbar{display:flex;align-items:center;gap:6px;padding:3px 6px;background:var(--openidea-bg-hover,rgba(128,128,128,.13));border-bottom:1px solid var(--openidea-border,#ccc)}
 .hunkbar .hn{color:var(--openidea-fg-muted,#777);font-family:var(--openidea-font-mono,monospace);font-size:11px}

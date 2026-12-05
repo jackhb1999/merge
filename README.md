@@ -59,6 +59,7 @@ https://google.github.io/styleguide/rustguide.html
 | Real Git | 所有操作走 `git` 进程，视图底部显示最近执行的精确命令文本 |
 | 补丁保真（EOF / CRLF） | `parse_patch` 保留每行原始字节：CRLF 的 `CR` 属于内容并原样保留；`\ No newline at end of file` 变成所跟随行的 `no_newline` 标记。`build_partial_patch` 按 git 的写法重新输出该标记并在必要时把「无换行的删除」拆成「删除 + 新增」，因此暂存结果与工作区字节完全一致，不会多加一个换行 |
 | hunk 内的 `+++` / `---` | 文件头只在第一个 `@@` 之前识别；进入 hunk 后 `+++counter;`、`---` 一律按内容处理（增行 / 删行），不会被误判成文件头而丢失 |
+| 长列表的渲染开销 | 文件行用 `content-visibility: auto` + `contain-intrinsic-size` 让浏览器跳过视口外的行（不支持的浏览器自动退回逐行渲染）；diff 的行**不做**同样的处理：它们靠 `min-width: max-content` 撑出横向滚动，跳过渲染会让滚动宽度算错，反而更晃 |
 | 默认折叠未更改内容 | 连续超过 3 行的上下文折叠为「⋯ N unchanged lines」，点击展开。折叠块**不随 diff 一起生成**：只发一个占位行，用户点开时页面发 `expand-ctx`，插件再把那一段未更改的行发过来（`ctx` 消息）。长文件的 DOM 因此小一个量级 |
 | 支持中英文 | `host::locale()` 选择 `i18n::strings`；清单标题由 `locales/zh-CN.json` 翻译 |
 | 右键菜单 | Open in Editor / Copy / Select All / Hide Whitespace Changes / Word Wrap，含 Ctrl+Enter、Ctrl+C、Ctrl+A |
