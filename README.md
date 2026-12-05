@@ -24,7 +24,8 @@ When you're using Sublime Merge, you're using Git. View the exact Git commands y
 1. 标识颜色：整文件删除显示红色 D，整文件新增显示绿色 A，暂存显示蓝色 S，工作区修改显示黄色 M
 2. Html 内部做 diff 行窗口化：长 diff 只在视口附近保留真实行，视口外换成等高占位，滚动时换入换出；行选中与 hunk 操作跨窗口保留；最后一个 `chunk` 带 `last` 标记
 3. git 操作展示 loading：动作消息带 `request`，插件在执行成功或失败后都回 `done`，页面收到 `done` 或 8 秒超时后关闭提示
-4.tab切换有问题；对应文件的tab应该只展示当前文件情况，现在是点过相应tab就会展示文件情况，多个文件的情况叠加展示
+4. 文件 tab 只展示当前文件：切换到另一个文件时强制替换内容区，不再把点过的多个文件叠加；同一文件行信息变化仍原地更新，避免闪烁
+5. git 操作 loading：改为覆盖内容区的居中遮罩卡片，带更大的 Spinner、高对比文字与 `role="status"`，操作期间不可误点底层按钮；`done` 或 8 秒超时后移除
 
 
 
@@ -58,9 +59,10 @@ https://google.github.io/styleguide/rustguide.html
 | 默认折叠未更改内容 | 连续超过 3 行的上下文折叠为「⋯ N unchanged lines」，点击展开 |
 | 支持中英文 | `host::locale()` 选择 `i18n::strings`；清单标题由 `locales/zh-CN.json` 翻译 |
 | 右键菜单 | Open in Editor / Copy / Select All / Hide Whitespace Changes / Word Wrap，含 Ctrl+Enter、Ctrl+C、Ctrl+A |
+| 文件 tab 只显示当前文件 | `applyTab` 在切换文件时强制替换内容区，不再叠加之前点过的文件；同一文件仍走 `setRow` 原地更新 |
 | 徽章颜色 | `Entry::added()` / `badge_for()` 按 D 红、A 绿、S 蓝、M 黄着色，行与 tab 一致 |
 | diff 行窗口化 | 插件给最终 `chunk` 加 `last`；页面只把视口附近的行放入 DOM，视口外等高占位，滚动时交换；选中状态和 hunk 文本取自页面缓存，自动换行时暂时退化为完整渲染 |
-| git 操作 loading | `Action.request` 贯穿动作与 `done` 消息；成功、失败和超时都会结束 loading |
+| git 操作 loading | `Action.request` 贯穿动作与 `done` 消息；成功、失败和超时都会结束 loading；提示改为居中遮罩卡片，带 Spinner 与 `role="status"` |
 
 ## 代码结构
 

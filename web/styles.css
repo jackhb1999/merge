@@ -87,6 +87,8 @@ textarea:focus{outline:1px solid var(--openidea-focus-ring,#4a90e2)}
 .cmdlog{padding:7px 10px;border-top:1px solid var(--openidea-border,#ccc);color:var(--openidea-fg-muted,#777);font-size:11px}
 .cmdlog code{display:block;font-family:var(--openidea-font-mono,monospace);white-space:pre-wrap;word-break:break-all}
 #cmdlog:empty,#msg-status:empty{display:none}
-.loading{position:fixed;top:8px;right:12px;z-index:80;display:flex;align-items:center;gap:7px;padding:5px 10px;border:1px solid var(--openidea-border,#bbb);border-radius:5px;background:var(--openidea-bg-elevated,#fff);color:var(--openidea-fg-muted,#666);font-size:11px;box-shadow:0 4px 12px rgba(0,0,0,.18)}
-.loading:before{content:"";width:11px;height:11px;flex:none;border:2px solid var(--openidea-border,#ccc);border-top-color:var(--openidea-accent,#3574f0);border-radius:50%;animation:merge-spin .7s linear infinite}
+/* A git action covers the view so it is obvious that the page is busy. */
+.loading{position:fixed;inset:0;z-index:100;display:flex;align-items:center;justify-content:center;background:var(--openidea-bg-hover,rgba(0,0,0,.2));backdrop-filter:blur(1px);cursor:progress}
+.loading-card{display:flex;align-items:center;gap:10px;padding:12px 18px;border:1px solid var(--openidea-accent,#3574f0);border-radius:8px;background:var(--openidea-bg-elevated,#fff);color:var(--openidea-fg-strong,#111);font-size:13px;font-weight:600;box-shadow:0 10px 30px rgba(0,0,0,.28)}
+.loading-spin{width:18px;height:18px;flex:none;border:3px solid var(--openidea-border,#ccc);border-top-color:var(--openidea-accent,#3574f0);border-radius:50%;animation:merge-spin .7s linear infinite}
 @keyframes merge-spin{to{transform:rotate(360deg)}}

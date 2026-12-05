@@ -185,8 +185,8 @@
   if(msg){ msg.addEventListener('input',function(){ send({t:'msg',v:this.value}); }); }
   // The content region is patched, never rebuilt: the page keeps the scroll
   // position, the selection and the focus, so the view does not flash.
-  function resetContent(m){
-    if(mode===m){ return; }
+  function resetContent(m,force){
+    if(mode===m && !force){ return; }
     mode=m;
     content.innerHTML='';
     groups={};
@@ -293,7 +293,9 @@
     var g=groups[sec];
     var el=g && g.files[path];
     if(mode!=='tab' || !el){
-      resetContent('tab');
+      // Switching files must drop the old pane. `resetContent` is a no-op
+      // when the mode is unchanged, so force the replacement here.
+      resetContent('tab',true);
       el=document.createElement('div');
       el.className='file';
       el.setAttribute('data-file-sec',sec);
