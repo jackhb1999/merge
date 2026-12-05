@@ -25,7 +25,7 @@ When you're using Sublime Merge, you're using Git. View the exact Git commands y
 2. Html 内部做 diff 行窗口化：长 diff 只在视口附近保留真实行，视口外换成等高占位，滚动时换入换出；行选中与 hunk 操作跨窗口保留；最后一个 `chunk` 带 `last` 标记
 3. git 操作展示 loading：动作消息带 `request`，插件在执行成功或失败后都回 `done`，页面收到 `done` 或 8 秒超时后关闭提示
 4. 文件 tab 只展示当前文件：切换到另一个文件时强制替换内容区，不再把点过的多个文件叠加；同一文件行信息变化仍原地更新，避免闪烁
-5. git 操作 loading：改为覆盖内容区的居中遮罩卡片，带更大的 Spinner、高对比文字与 `role="status"`，操作期间不可误点底层按钮；`done` 或 8 秒超时后移除
+5. git 操作 loading：在内容区居中显示 Spinner 与文字，不加遮罩、不做卡片，也不拦截点击；`done` 或 8 秒超时后移除
 
 
 
@@ -62,7 +62,7 @@ https://google.github.io/styleguide/rustguide.html
 | 文件 tab 只显示当前文件 | `applyTab` 在切换文件时强制替换内容区，不再叠加之前点过的文件；同一文件仍走 `setRow` 原地更新 |
 | 徽章颜色 | `Entry::added()` / `badge_for()` 按 D 红、A 绿、S 蓝、M 黄着色，行与 tab 一致 |
 | diff 行窗口化 | 插件给最终 `chunk` 加 `last`；页面只把视口附近的行放入 DOM，视口外等高占位，滚动时交换；选中状态和 hunk 文本取自页面缓存，自动换行时暂时退化为完整渲染 |
-| git 操作 loading | `Action.request` 贯穿动作与 `done` 消息；成功、失败和超时都会结束 loading；提示改为居中遮罩卡片，带 Spinner 与 `role="status"` |
+| git 操作 loading | `Action.request` 贯穿动作与 `done` 消息；成功、失败和超时都会结束 loading；提示在内容区居中显示 Spinner 与文字，无遮罩、无卡片、`role="status"` |
 
 ## 代码结构
 
