@@ -109,6 +109,16 @@ openidea-plugin link
 
 
 
+# 发布
+```sh
+openidea-plugin pack . --key <私钥> --publisher jackhb1999 --out jackhb1999.merge-0.2.3.oiplugin
+```
+https://github.com/jackhb1999/merge 更新代码，发布版本
+将发布更新到 https://github.com/jackhb1999/openidea-plugins 后，发起 PR 合并到主分支（https://github.com/l0ng-ai/openidea-plugins）。
+
+
+
+
 
 # 优化
 所有 git 操作都走 process:git 跑真实 git 子进程，且“每次动作成功后清空缓存、强制重新下发工作区/暂存区文件列表”。对照 OpenIDEA 的插件运行时模型，「卡」的根源基本能锁定。
