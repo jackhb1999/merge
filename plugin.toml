@@ -1,10 +1,10 @@
 id = "jackhb1999.merge"
 name = "Merge"
-version = "0.2.3"
+version = "0.2.4"
 description = "A precise Git commit side bar: inline diffs, line/hunk staging, branch switching, pull/push and an exact git command log."
 authors = ["jackhb1999"]
 license = "MIT"
-change-notes = "0.2.3 — The side bar now lists every git worktree in the opened folder by its relative path and keeps a separate state for each one. Pull and push run inside a cancellable task with a 60s budget. Diffs are read once per section and split by file, with a size guard for oversized diffs."
+change-notes = "0.2.4 — The Refresh button and reopening the view now re-read git status, so a file staged and edited afterwards appears in the working area again."
 categories = ["vcs"]
 icon = "icon.svg"
 engines.openidea = "^1.20"
