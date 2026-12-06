@@ -29,6 +29,7 @@ const BODY: &str = include_str!("../../web/shell.html");
 /// frame is reloaded, which is right: the content is another one.
 pub fn shell(strings: &Strings, project: &str) -> String {
     let body = BODY
+        .replace("{{switch_repository}}", &esc(strings.switch_repository))
         .replace("{{branches}}", &esc(strings.branches))
         .replace("{{pull}}", &esc(strings.pull))
         .replace("{{push}}", &esc(strings.push))

@@ -327,12 +327,20 @@ fn push_span(out: &mut String, class: &str, chars: &[char]) {
     out.push_str("</span>");
 }
 
+const MAX_HIGHLIGHT_CHARS: usize = 4096;
+
 /// Highlight one line of source. The path selects the keyword table.
 pub fn highlight(content: &str, path: &str) -> String {
     let language = language_for(path);
     let comment = line_comment(language);
     let words = keywords(language);
-    let chars: Vec<char> = content.chars().collect();
+    // A minified file can hold a single line of megabytes: colourising every
+    // token there would make a click slow without showing anything useful.
+    let mut chars: Vec<char> = content.chars().take(MAX_HIGHLIGHT_CHARS + 1).collect();
+    if chars.len() > MAX_HIGHLIGHT_CHARS {
+        chars.truncate(MAX_HIGHLIGHT_CHARS);
+        chars.push('…');
+    }
     let mut out = String::with_capacity(content.len() + 16);
     let mut index = 0;
 
@@ -418,5 +426,12 @@ mod tests {
         assert!(highlight("def foo():", "a.py").contains("tok-k\">def"));
         assert!(highlight("SELECT * FROM t", "a.sql").contains("tok-k\">SELECT"));
         assert_eq!(highlight("plain text", "a.unknown"), "plain text");
+    }
+
+    #[test]
+    fn truncates_a_very_long_line() {
+        let html = highlight(&"a".repeat(MAX_HIGHLIGHT_CHARS * 2), "a.rs");
+        assert!(html.ends_with('…'));
+        assert!(html.chars().count() <= MAX_HIGHLIGHT_CHARS + 1);
     }
 }

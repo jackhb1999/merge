@@ -1,6 +1,9 @@
 (function(){
   var msg=document.getElementById('msg');
   var menu=document.getElementById('ctx');
+  var branchMenu=document.getElementById('branch-menu');
+  var repoMenu=document.getElementById('repo-menu');
+  var shownRepo='';
   var content=document.getElementById('content');
   var ctxTarget=null;
   var acked=false;
@@ -38,7 +41,11 @@
     send(d);
   }
   function setHtml(id,html){ var el=document.getElementById(id); if(el && html!==null && html!==undefined){ el.innerHTML=html; } }
-  function hideMenu(){ if(menu){ menu.hidden=true; } }
+  function hideMenu(){
+    if(menu){ menu.hidden=true; }
+    if(branchMenu){ branchMenu.hidden=true; }
+    if(repoMenu){ repoMenu.hidden=true; }
+  }
   function hunkIndex(hunk){
     var b=hunk.querySelector('[data-hunk]');
     return b?Number(b.getAttribute('data-hunk')):-1;
@@ -117,7 +124,9 @@
   }
   document.addEventListener('click',function(e){
     var br=e.target.closest('[data-branches]');
-    if(br){ var bm=document.getElementById('branch-menu'); if(bm){ bm.hidden=!bm.hidden; } return; }
+    if(br){ if(branchMenu){ branchMenu.hidden=!branchMenu.hidden; } return; }
+    var rp=e.target.closest('[data-repos]');
+    if(rp){ if(repoMenu){ repoMenu.hidden=!repoMenu.hidden; } return; }
     var mi=e.target.closest('[data-menu]');
     if(mi){ handleMenu(mi.getAttribute('data-menu')); hideMenu(); return; }
     var b=e.target.closest('[data-act]');
@@ -521,6 +530,13 @@
   }
   function applyState(d){
     acked=true;
+    if(typeof d.repo==='string' && d.repo!==shownRepo){
+      // A different repository must not keep the previous one's rows.
+      shownRepo=d.repo;
+      resetContent('summary',true);
+    }
+    setHtml('repo-label',d.repo_label);
+    setHtml('repo-menu',d.repo_menu);
     setHtml('branch-label',d.branch);
     setHtml('branch-menu',d.branch_menu);
     setHtml('ctx',d.ctx);

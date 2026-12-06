@@ -7,8 +7,13 @@ button:disabled{opacity:.45;cursor:default}
 .hdr{display:flex;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid var(--openidea-border,#ccc)}
 .branch-box{position:relative}
 .branch{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border:1px solid var(--openidea-border,#ccc);border-radius:4px;color:var(--openidea-fg-strong,#222)}
+.repo-box{min-width:0;flex:0 1 auto}
+.repo{display:block;max-width:100%;white-space:normal;text-align:left;overflow-wrap:anywhere;word-break:break-all}
+.repo #repo-label{white-space:normal;overflow-wrap:anywhere;word-break:break-all}
+.repo-menu{min-width:230px;max-width:min(340px,calc(100vw - 24px))}
 .branch-menu{position:absolute;top:100%;left:0;z-index:20;min-width:170px;max-height:240px;overflow:auto;padding:4px;border:1px solid var(--openidea-border,#bbb);border-radius:5px;background:var(--openidea-bg-elevated,#fff);box-shadow:0 6px 18px rgba(0,0,0,.2)}
 .branch-menu button{display:block;width:100%;text-align:left;border:none;background:transparent;padding:5px 8px}
+.repo-menu button{white-space:normal;overflow-wrap:anywhere;word-break:break-all}
 .branch-menu button:hover{background:var(--openidea-bg-hover,rgba(128,128,128,.15))}
 .branch-menu .cur{font-weight:700;color:var(--openidea-accent,#3574f0)}
 .spacer{flex:1}
@@ -73,6 +78,8 @@ textarea:focus{outline:1px solid var(--openidea-focus-ring,#4a90e2)}
 .dl.meta{color:var(--openidea-fg-muted,#777)}
 .collapsed{padding:2px 0 2px 94px;color:var(--openidea-link,#3574f0);cursor:pointer;background:var(--openidea-bg-hover,rgba(128,128,128,.08))}
 .empty{padding:8px;color:var(--openidea-fg-muted,#777)}
+.diff-limit{padding:8px;color:var(--openidea-fg-muted,#777)}
+.diff-limit button{margin-left:6px}
 .tok-k{color:var(--openidea-link,#7b3fe4);font-weight:600}
 .tok-s{color:var(--openidea-success,#2e7d32)}
 .tok-c{color:var(--openidea-fg-muted,#888);font-style:italic}

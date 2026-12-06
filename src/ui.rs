@@ -553,6 +553,23 @@ fn render_branch_menu(input: &RenderInput<'_>) -> String {
     out
 }
 
+/// The worktrees inside the project folder. Each item is
+/// `(relative path, absolute path)`: the relative path identifies the
+/// repository in the menu and is shown in full, the absolute one is a tooltip.
+pub fn render_repo_menu(repos: &[(String, String)], current: &str) -> String {
+    let mut out = String::new();
+    for (relative, absolute) in repos {
+        out.push_str(&format!(
+            r#"<button class="{class}" data-act="switch-repo" data-value="{value}" title="{title}">{label}</button>"#,
+            class = if relative == current { "cur" } else { "" },
+            value = esc(relative),
+            title = esc(absolute),
+            label = esc(relative),
+        ));
+    }
+    out
+}
+
 /// The error box under the commit message. The last git command is shown in
 /// the command log, so it is not repeated here.
 fn render_status(input: &RenderInput<'_>) -> String {

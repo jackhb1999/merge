@@ -1,10 +1,10 @@
 id = "jackhb1999.merge"
 name = "Merge"
-version = "0.2.2"
+version = "0.2.3"
 description = "A precise Git commit side bar: inline diffs, line/hunk staging, branch switching, pull/push and an exact git command log."
 authors = ["jackhb1999"]
 license = "MIT"
-change-notes = "0.2.2 — A click no longer rebuilds the page: only the changed parts are sent and the page patches them, the diffs are not read again, and every message stays below the size the IDE allows. The state is kept per project, so another project no longer shows the files of the last one. The unchanged context is only sent when it is opened."
+change-notes = "0.2.3 — The side bar now lists every git worktree in the opened folder by its relative path and keeps a separate state for each one. Pull and push run inside a cancellable task with a 60s budget. Diffs are read once per section and split by file, with a size guard for oversized diffs."
 categories = ["vcs"]
 icon = "icon.svg"
 engines.openidea = "^1.20"

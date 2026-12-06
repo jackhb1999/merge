@@ -8,8 +8,9 @@
 //! through `vcs.read`.
 //!
 //! The plugin instance is shared by every window of the IDE, so the state is
-//! kept per project: the root of the project is the key. Without it the
-//! sidebar would show the files of the project that was looked at last.
+//! kept per project and repository: the project root and the worktree root are
+//! the key. Without it the sidebar would show the files of the project or the
+//! repository that was looked at last.
 
 mod git;
 mod highlight;
@@ -19,7 +20,9 @@ mod ui;
 
 use std::collections::HashMap;
 
-use git::{Entry, Git, Patch, PatchAction, Section, build_partial_patch, parse_patch};
+use git::{
+    Entry, Git, Patch, PatchAction, Section, build_partial_patch, parse_patch, patch_file_path,
+};
 use openidea_plugin::host;
 use openidea_plugin::views::{Body, Button, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Event, Invocation, Plugin, register_plugin};
@@ -31,6 +34,10 @@ const COMMAND_LOG_LIMIT: usize = 16;
 /// The biggest markup one message carries. The IDE refuses a message of more
 /// than 8 MiB, and a smaller message keeps the page responsive.
 const MESSAGE_LIMIT: usize = 1 << 20;
+/// A single file's diff above this size is not parsed into DOM rows.
+const MAX_DIFF_BYTES: usize = 4 << 20;
+/// A whole `git diff` above this size is discarded before parsing.
+const MAX_FULL_DIFF_BYTES: usize = 16 << 20;
 
 /// The state of one project.
 #[derive(Debug)]
@@ -193,11 +200,15 @@ struct Snapshot {
 /// The plugin: one instance for every window of the IDE.
 #[derive(Default)]
 pub struct Merge {
-    /// The state of every project that was looked at, keyed by its root.
-    projects: HashMap<String, Project>,
-    /// The project of the last message, so a keystroke does not ask the host
-    /// for the project again.
-    current: Option<String>,
+    /// The state of every project and repository that was looked at.
+    projects: HashMap<(String, String), Project>,
+    /// The worktrees mapped in each project, keyed by the project root.
+    repos: HashMap<String, Vec<String>>,
+    /// The worktree chosen in each project.
+    selected: HashMap<String, String>,
+    /// The project and repository of the last message, so a keystroke does
+    /// not ask the host for them again.
+    current: Option<(String, String)>,
     /// Whether the page asked for the state, so the view is open.
     view_ready: bool,
 }
@@ -218,6 +229,82 @@ fn project_root(project: &host::Project) -> String {
 /// The root of the project the invocation belongs to.
 fn root_of(ctx: &Invocation) -> Option<String> {
     Some(project_root(&ctx.project()?))
+}
+
+/// Normalize a path for comparisons across separators and Windows casing.
+fn norm_path(path: &str) -> String {
+    let mut value = path.trim_end_matches(['/', '\\']).replace('\\', "/");
+    if cfg!(windows) {
+        value.make_ascii_lowercase();
+    }
+    value
+}
+
+fn same_path(left: &str, right: &str) -> bool {
+    !left.is_empty() && norm_path(left) == norm_path(right)
+}
+
+/// Whether `path` is `root` or one of its descendants.
+fn is_inside(path: &str, root: &str) -> bool {
+    let path = norm_path(path);
+    let root = norm_path(root);
+    !root.is_empty() && (path == root || path.starts_with(&format!("{root}/")))
+}
+
+/// The path of `path` relative to `root`, with forward slashes. Comparison
+/// ignores case and separators, but the returned path keeps their original
+/// spelling so the folder a user created is shown as it is named.
+fn relative_to(root: &str, path: &str) -> Option<String> {
+    let root = norm_path(root);
+    let path_norm = norm_path(path);
+    if root.is_empty() || path_norm == root {
+        return None;
+    }
+    let prefix = format!("{root}/");
+    if !path_norm.starts_with(&prefix) {
+        return None;
+    }
+    let source = path.trim_end_matches(['/', '\\']);
+    source
+        .get(prefix.len()..)
+        .map(|rest| rest.replace('\\', "/"))
+}
+
+/// The full path of the repository folder relative to the project folder.
+/// The project folder itself is shown as `.`.
+fn repo_relative(root: &str, repo: &str) -> String {
+    relative_to(root, repo).unwrap_or_else(|| ".".into())
+}
+
+/// The git worktrees inside this folder. Only the repositories the IDE mapped
+/// under the project root are listed: a repository that encloses the folder is
+/// not one of its subprojects. The project root itself is the fallback when no
+/// worktree is mapped, keeping single-repository projects unchanged.
+fn discover_repos(project: &host::Project, root: &str) -> Vec<String> {
+    let mut repos: Vec<String> = project
+        .vcs_roots()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| path.trim_end_matches(['/', '\\']).to_owned())
+        .filter(|path| is_inside(path, root))
+        .collect();
+    repos.sort_by_key(|path| repo_relative(root, path));
+    repos.dedup_by(|left, right| same_path(left, right));
+    if repos.is_empty() {
+        repos.push(root.to_owned());
+    }
+    repos
+}
+
+/// The repository to show before the user chooses one: the folder itself when
+/// it is a repository, otherwise the first subrepository by relative path.
+fn default_repo(root: &str, repos: &[String]) -> String {
+    repos
+        .iter()
+        .find(|repo| same_path(repo, root))
+        .cloned()
+        .or_else(|| repos.first().cloned())
+        .unwrap_or_else(|| root.to_owned())
 }
 
 fn find_entry<'a>(entries: &'a [Entry], section: Section, path: &str) -> Option<&'a Entry> {
@@ -279,8 +366,29 @@ fn run_git_action(
     match action.id.as_str() {
         "refresh" => {}
         "switch-branch" => git.switch_branch(action.value.as_deref().unwrap_or(""))?,
-        "pull" => git.pull()?,
-        "push" => git.push()?,
+        "pull" | "push" => {
+            let strings = i18n::strings(&host::locale());
+            let title = if action.id == "pull" {
+                strings.pulling
+            } else {
+                strings.pushing
+            };
+            // A task raises this synchronous call's budget from 5s to 60s and
+            // lets the user cancel the git process. It does not make the call
+            // asynchronous: git still runs on this plugin's actor thread.
+            let task = host::begin_task(title, true);
+            task.report(0, None, Some(strings.task_starting));
+            let outcome = if action.id == "pull" {
+                git.pull()
+            } else {
+                git.push()
+            };
+            if outcome.is_ok() && task.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            task.report(1, Some(1), Some(strings.task_done));
+            outcome?;
+        }
         "stage" => git.stage(&[required_path(action)?.to_owned()])?,
         "unstage" => git.unstage(&[required_path(action)?.to_owned()])?,
         "discard" => {
@@ -336,7 +444,7 @@ impl State {
     /// The files and the branches are read again only when they can have
     /// changed: a click that only changes the view must not run `git status`
     /// over and over.
-    fn snapshot(&mut self, git: &mut Git<'_>) -> Snapshot {
+    fn snapshot(&mut self, git: &mut Git<'_>, repo: &str) -> Snapshot {
         let strings = i18n::strings(&host::locale());
         let mut failure = None;
         if self.files_dirty {
@@ -361,13 +469,30 @@ impl State {
         // `vcs.read`: the commit the IDE is preparing right now.
         let mut included: Vec<String> = Vec::new();
         if let Ok(Some(draft)) = host::pending_commit() {
-            if self.message.is_empty() {
+            // A draft prepared for another repository must not show up here.
+            let owns_draft = draft.changes.is_empty()
+                || draft.changes.iter().any(|change| {
+                    change.repository.is_empty() || same_path(&change.repository, repo)
+                });
+            if owns_draft && self.message.is_empty() {
                 self.message = draft.message;
             }
+            // The draft belongs to the window's project, which can hold
+            // several repositories. Only this repository's files count here.
             included = draft
                 .changes
                 .into_iter()
-                .map(|change| change.path)
+                .filter(|change| {
+                    change.repository.is_empty() || same_path(&change.repository, repo)
+                })
+                .filter_map(|change| {
+                    relative_to(repo, &change.path).or_else(|| {
+                        // A draft can also name the file relative to the
+                        // project rather than absolutely.
+                        (!std::path::Path::new(&change.path).is_absolute())
+                            .then(|| change.path.replace('\\', "/"))
+                    })
+                })
                 .collect();
         }
 
@@ -391,22 +516,65 @@ impl State {
             keys.push(key.clone());
         }
 
-        // The diffs are read again only when the repository changed or when a
-        // file was opened for the first time: a click must not run `git diff`
-        // for every file that is expanded.
+        // One full diff per section replaces one `git diff` per expanded file:
+        // at most two processes for any number of open files. The patch is
+        // split by path and kept in the same cache the fingerprint uses.
         let mut cache = std::mem::take(&mut self.diffs);
         if self.diffs_dirty {
             cache.clear();
             self.diffs_dirty = false;
         }
-        for (section, path) in &keys {
-            if cache.iter().any(|(s, p, _)| s == section && p == path) {
+        let missing: Vec<(Section, String)> = keys
+            .iter()
+            .filter(|(section, path)| !cache.iter().any(|(s, p, _)| s == section && p == path))
+            .cloned()
+            .collect();
+        for section in [Section::Working, Section::Staged] {
+            let wanted: Vec<String> = missing
+                .iter()
+                .filter(|(sec, _)| *sec == section)
+                .map(|(_, path)| path.clone())
+                .collect();
+            if wanted.is_empty() {
                 continue;
             }
             let diff = git
-                .diff(path, *section, self.hide_whitespace)
+                .diff_all(section, self.hide_whitespace)
                 .unwrap_or_default();
-            cache.push((*section, path.clone(), parse_patch(&diff)));
+            let too_big = diff.len() > MAX_FULL_DIFF_BYTES;
+            let files = if too_big {
+                Vec::new()
+            } else {
+                parse_patch(&diff).files
+            };
+            // A patch with no `diff --git` header is a single-file fragment;
+            // attribute it to the path that was asked for.
+            let single = files.len() == 1 && patch_file_path(&files[0]).is_none();
+            for path in wanted {
+                let found = files
+                    .iter()
+                    .find(|file| patch_file_path(file).as_deref() == Some(path.as_str()))
+                    .or_else(|| single.then_some(&files[0]));
+                let patch = if too_big {
+                    Patch {
+                        files: Vec::new(),
+                        oversized: true,
+                    }
+                } else {
+                    match found {
+                        None => Patch::default(),
+                        Some(file) if file.byte_len() <= MAX_DIFF_BYTES => Patch {
+                            files: vec![file.clone()],
+                            oversized: false,
+                        },
+                        Some(_) => Patch {
+                            files: Vec::new(),
+                            oversized: true,
+                        },
+                    }
+                };
+                cache.push((section, path, patch));
+            }
         }
         cache.retain(|(s, p, _)| keys.iter().any(|(ks, kp)| ks == s && kp == p));
         let patches: Vec<(Section, String, Patch)> = keys
@@ -484,6 +652,7 @@ impl State {
         sent: &mut Sent,
         action: &Action,
         ctx: &Invocation,
+        repo: &str,
     ) -> Result<bool, Error> {
         // Actions that only change view state need no repository access.
         match action.id.as_str() {
@@ -497,7 +666,7 @@ impl State {
                     let Some(project) = ctx.project() else {
                         return Ok(false);
                     };
-                    let mut git = Git::new(&project);
+                    let mut git = Git::new(&project, repo);
                     self.entries = git.status()?;
                     self.files_dirty = false;
                     self.record_commands(std::mem::take(&mut git.commands));
@@ -569,12 +738,10 @@ impl State {
                 return Ok(false);
             }
             "open-in-editor" => {
-                let project = ctx
-                    .project()
-                    .ok_or_else(|| Error::Failed("Open a project first.".into()))?;
-                let root = project.root()?;
+                // The paths of the view are relative to the repository, not
+                // to the folder that contains several repositories.
                 let relative = required_path(action)?;
-                let absolute = format!("{}/{}", root.trim_end_matches(['/', '\\']), relative);
+                let absolute = format!("{}/{}", repo.trim_end_matches(['/', '\\']), relative);
                 let line = action.line.unwrap_or(1).saturating_sub(1);
                 host::open_location(&absolute, line, 0)?;
                 return Ok(false);
@@ -587,7 +754,7 @@ impl State {
         let project = ctx
             .project()
             .ok_or_else(|| Error::Failed("Open a project first.".into()))?;
-        let mut git = Git::new(&project);
+        let mut git = Git::new(&project, repo);
         let outcome = run_git_action(&mut git, action, &self.message, self.hide_whitespace);
         self.record_commands(std::mem::take(&mut git.commands));
         outcome?;
@@ -808,12 +975,21 @@ fn push_inlines(
             strings: i18n::strings(&host::locale()),
             word_wrap: state.word_wrap,
         };
-        let file = FileDiff {
-            section: *section,
-            path: path.as_str(),
-            file: patch.first(),
+        let fragments = if patch.oversized {
+            vec![format!(
+                r#"<div class="diff"><div class="diff-limit">{} <button data-act="open-in-editor" data-path="{}">{}</button></div></div>"#,
+                ui::escape(options.strings.diff_too_large),
+                ui::escape(path),
+                ui::escape(options.strings.open_in_editor),
+            )]
+        } else {
+            let file = FileDiff {
+                section: *section,
+                path: path.as_str(),
+                file: patch.first(),
+            };
+            ui::render_inline_fragments(&options, &file)
         };
-        let fragments = ui::render_inline_fragments(&options, &file);
         let html = fragments.concat();
         sent.set_inline(*section, path, fingerprint, html);
         // The diff is new, so the context blocks of the file are gone: the
@@ -847,14 +1023,39 @@ fn push_inlines(
 }
 
 impl Merge {
-    /// The project of the invocation, as the key of its state.
+    /// The project and the repository shown for this invocation.
     ///
-    /// The plugin instance is shared by every window of the IDE, so the root
-    /// of the project is what tells the states apart.
-    fn focus(&mut self, ctx: &Invocation) -> Option<String> {
-        let root = root_of(ctx)?;
-        self.current = Some(root.clone());
-        Some(root)
+    /// The worktrees are discovered once per project. A choice the user made
+    /// is kept until a refresh finds different repositories.
+    fn key_for(&mut self, ctx: &Invocation) -> Option<(String, String)> {
+        let project = ctx.project()?;
+        let root = project_root(&project);
+        if !self.repos.contains_key(&root) {
+            self.repos
+                .insert(root.clone(), discover_repos(&project, &root));
+        }
+        let repos = self.repos.get(&root).cloned().unwrap_or_default();
+        let chosen = self
+            .selected
+            .get(&root)
+            .filter(|repo| repos.iter().any(|path| same_path(path, repo)))
+            .cloned();
+        let repo = match chosen {
+            Some(repo) => repo,
+            None => {
+                let repo = default_repo(&root, &repos);
+                self.selected.insert(root.clone(), repo.clone());
+                repo
+            }
+        };
+        Some((root, repo))
+    }
+
+    /// Remember the project and repository of this message.
+    fn focus(&mut self, ctx: &Invocation) -> Option<(String, String)> {
+        let key = self.key_for(ctx)?;
+        self.current = Some(key.clone());
+        Some(key)
     }
 
     /// Send the whole state to the page.
@@ -872,10 +1073,26 @@ impl Merge {
             host::post_view_message(VIEW, &payload.to_string())?;
             return Ok(());
         };
-        let root = project_root(&project);
-        let entry = self.projects.entry(root.clone()).or_default();
-        let mut git = Git::new(&project);
-        let snapshot = entry.state.snapshot(&mut git);
+        let (root, repo) = self
+            .key_for(ctx)
+            .ok_or_else(|| Error::Failed("Open a project first.".into()))?;
+        let repos = self
+            .repos
+            .get(&root)
+            .cloned()
+            .unwrap_or_else(|| vec![repo.clone()]);
+        let options: Vec<(String, String)> = repos
+            .iter()
+            .map(|path| (repo_relative(&root, path), path.clone()))
+            .collect();
+        let label = repo_relative(&root, &repo);
+        let repo_menu = ui::render_repo_menu(&options, &label);
+        let entry = self
+            .projects
+            .entry((root.clone(), repo.clone()))
+            .or_default();
+        let mut git = Git::new(&project, &repo);
+        let snapshot = entry.state.snapshot(&mut git, &repo);
         if let Some(failure) = &snapshot.failure {
             entry.state.error = Some(failure.clone());
         }
@@ -891,6 +1108,9 @@ impl Merge {
         let payload = serde_json::json!({
             "t": "state",
             "project": root,
+            "repo": label.clone(),
+            "repo_label": label,
+            "repo_menu": repo_menu,
             "tab": entry.state.active_tab.clone(),
             "branch": regions.branch,
             "branch_menu": regions.branch_menu,
@@ -901,6 +1121,7 @@ impl Merge {
             "cmdlog": regions.cmdlog,
             "author": regions.author,
             "message": entry.state.message.clone(),
+            "included": snapshot.included.len(),
         });
         host::post_view_message(VIEW, &payload.to_string())?;
 
@@ -935,12 +1156,18 @@ impl Plugin for Merge {
     ) -> Result<Option<String>, Error> {
         match id {
             "refresh" => {
+                // A refresh also finds repositories added to the folder.
+                if let Some(project) = ctx.project() {
+                    let root = project_root(&project);
+                    self.repos
+                        .insert(root.clone(), discover_repos(&project, &root));
+                }
                 // The refresh reads the repository again.
-                if let Some(root) = self.focus(ctx) {
-                    let project = self.projects.entry(root).or_default();
-                    project.state.files_dirty = true;
-                    project.state.meta_dirty = true;
-                    project.state.diffs_dirty = true;
+                if let Some(key) = self.focus(ctx) {
+                    let entry = self.projects.entry(key).or_default();
+                    entry.state.files_dirty = true;
+                    entry.state.meta_dirty = true;
+                    entry.state.diffs_dirty = true;
                 }
                 self.push_state(ctx)?;
                 Ok(Some("Merge refreshed.".into()))
@@ -968,17 +1195,17 @@ impl Plugin for Merge {
         if !repository_changed {
             return;
         }
-        if let Some(root) = self.focus(ctx) {
-            let project = self.projects.entry(root).or_default();
-            project.state.files_dirty = true;
-            project.state.diffs_dirty = true;
+        if let Some(key) = self.focus(ctx) {
+            let entry = self.projects.entry(key).or_default();
+            entry.state.files_dirty = true;
+            entry.state.diffs_dirty = true;
             // The branch and the author change only when the repository
             // itself changed.
             if events
                 .iter()
                 .any(|event| matches!(event, Event::VcsChanged(_)))
             {
-                project.state.meta_dirty = true;
+                entry.state.meta_dirty = true;
             }
         }
         // The state is sent to the page: the frame stays, so the view
@@ -1005,10 +1232,13 @@ impl Views for Merge {
         // keys the frame by its document, so a changed document reloads the
         // frame and the view flashes. The state is sent as a message instead.
         let html = ui::shell(strings, &root);
-        let status = self
-            .projects
-            .get(&root)
-            .map(|project| project.state.status.clone())
+        let key = self.key_for(ctx);
+        let status = key
+            .and_then(|key| {
+                self.projects
+                    .get(&key)
+                    .map(|project| project.state.status.clone())
+            })
             .unwrap_or_default();
         Ok(View::new(Body::Html(html))
             .button(Button::new("refresh", strings.refresh).icon("refresh"))
@@ -1030,8 +1260,8 @@ impl Views for Merge {
                     Message::Ready => {
                         self.view_ready = true;
                         // The page is new, so it needs everything again.
-                        if let Some(root) = self.focus(ctx) {
-                            self.projects.entry(root).or_default().sent = Sent::default();
+                        if let Some(key) = self.focus(ctx) {
+                            self.projects.entry(key).or_default().sent = Sent::default();
                         }
                         self.push_state(ctx)?;
                     }
@@ -1039,38 +1269,80 @@ impl Views for Merge {
                     Message::Text(text) => {
                         // The project is remembered, so a keystroke does not
                         // ask the host for it.
-                        let root = match self.current.clone() {
-                            Some(root) => root,
+                        let key = match self.current.clone() {
+                            Some(key) => key,
                             None => match self.focus(ctx) {
-                                Some(root) => root,
+                                Some(key) => key,
                                 None => return Ok(()),
                             },
                         };
-                        self.projects.entry(root).or_default().state.message = text;
+                        self.projects.entry(key).or_default().state.message = text;
                     }
-                    Message::Tab { key } => {
-                        if let Some(root) = self.focus(ctx) {
-                            self.projects.entry(root).or_default().state.active_tab = key;
+                    Message::Tab { key: tab } => {
+                        if let Some(key) = self.focus(ctx) {
+                            self.projects.entry(key).or_default().state.active_tab = tab;
                         }
                         self.push_state(ctx)?;
                     }
                     Message::Select { section, path } => {
-                        if let Some(root) = self.focus(ctx) {
-                            self.projects.entry(root).or_default().state.active_tab =
+                        if let Some(key) = self.focus(ctx) {
+                            self.projects.entry(key).or_default().state.active_tab =
                                 format!("{}:{}", section.key(), path);
                         }
                         self.push_state(ctx)?;
                     }
                     Message::Action(action) => {
                         let request = action.request.clone();
-                        let Some(root) = self.focus(ctx) else {
+                        let Some(key) = self.focus(ctx) else {
                             return Ok(());
                         };
+                        let (root, repo) = key.clone();
+                        if action.id == "switch-repo" {
+                            // The page names a repository by its path relative
+                            // to the folder. Only one we discovered is valid.
+                            let chosen = action.value.clone().unwrap_or_default();
+                            let allowed = self.repos.get(&root).cloned().unwrap_or_default();
+                            let match_repo = allowed
+                                .iter()
+                                .find(|path| repo_relative(&root, path) == chosen)
+                                .cloned();
+                            let pushed = if let Some(chosen_path) = match_repo {
+                                let next = (root.clone(), chosen_path.clone());
+                                self.selected.insert(root.clone(), chosen_path);
+                                {
+                                    let entry = self.projects.entry(next).or_default();
+                                    entry.state.files_dirty = true;
+                                    entry.state.meta_dirty = true;
+                                    entry.state.diffs_dirty = true;
+                                    entry.sent = Sent::default();
+                                }
+                                self.push_state(ctx)
+                            } else {
+                                if let Some(entry) = self.projects.get_mut(&key) {
+                                    entry.state.error = Some(
+                                        i18n::strings(&host::locale()).unknown_repository.into(),
+                                    );
+                                }
+                                self.push_state(ctx)
+                            };
+                            if let Some(request) = request {
+                                let payload = serde_json::json!({
+                                    "t": "done",
+                                    "project": root,
+                                    "request": request,
+                                });
+                                let _ = host::post_view_message(VIEW, &payload.to_string());
+                            }
+                            pushed?;
+                            return Ok(());
+                        }
                         let outcome = {
-                            let project = self.projects.entry(root.clone()).or_default();
-                            project.state.message = action.message.clone();
-                            project.state.error = None;
-                            project.state.apply_action(&mut project.sent, &action, ctx)
+                            let entry = self.projects.entry(key.clone()).or_default();
+                            entry.state.message = action.message.clone();
+                            entry.state.error = None;
+                            entry
+                                .state
+                                .apply_action(&mut entry.sent, &action, ctx, &repo)
                         };
                         // The actions that only change the view are handled in
                         // the page; the others changed the repository, so the
@@ -1078,8 +1350,8 @@ impl Views for Merge {
                         let needs_state = match outcome {
                             Ok(needs) => needs,
                             Err(error) => {
-                                if let Some(project) = self.projects.get_mut(&root) {
-                                    project.state.error = Some(error.to_string());
+                                if let Some(entry) = self.projects.get_mut(&key) {
+                                    entry.state.error = Some(error.to_string());
                                 }
                                 true
                             }
@@ -1115,7 +1387,7 @@ register_plugin!(Merge, views);
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
-    use openidea_plugin::{CommitChange, CommitDraft, ProcessOutput};
+    use openidea_plugin::{CommitChange, CommitDraft, ProcessOutput, RepositoryInfo};
 
     const PATCH: &str = concat!(
         "diff --git a/README.md b/README.md\n",
@@ -1142,6 +1414,31 @@ mod tests {
         "+new\n",
     );
 
+    /// A full diff with two named files, as one `git diff` call returns.
+    const FULL_DIFF: &str = concat!(
+        "diff --git a/README.md b/README.md\n",
+        "--- a/README.md\n",
+        "+++ b/README.md\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+        "diff --git a/lib.rs b/lib.rs\n",
+        "--- a/lib.rs\n",
+        "+++ b/lib.rs\n",
+        "@@ -1 +1 @@\n",
+        "-before\n",
+        "+after\n",
+    );
+
+    /// Skip the `-C <worktree>` the plugin prefixes to every git command.
+    fn git_args(args: &[String]) -> &[String] {
+        if args.first().map(String::as_str) == Some("-C") {
+            &args[2..]
+        } else {
+            args
+        }
+    }
+
     fn install_git_mock() -> MockHost {
         install_git_mock_with(PATCH)
     }
@@ -1157,6 +1454,7 @@ mod tests {
             "clipboard",
         ]);
         host.on_process("git", move |args, _| {
+            let args = git_args(&args);
             let output = match args.first().map(String::as_str) {
                 Some("status") => " M README.md\0M  lib.rs\0".to_owned(),
                 Some("rev-parse") => "master\n".to_owned(),
@@ -1181,11 +1479,16 @@ mod tests {
         }
     }
 
+    /// The key of the default repository of a project in the mock.
+    fn key(root: &str) -> (String, String) {
+        (root.to_owned(), root.to_owned())
+    }
+
     /// The state of the project the mock is in.
     fn state_of(plugin: &Merge) -> &State {
         &plugin
             .projects
-            .get("/project")
+            .get(&key("/project"))
             .expect("the state of the project")
             .state
     }
@@ -1224,7 +1527,7 @@ mod tests {
     fn diff_runs(host: &MockHost) -> usize {
         host.process_runs()
             .iter()
-            .filter(|run| run.args.first().map(String::as_str) == Some("diff"))
+            .filter(|run| git_args(&run.args).first().map(String::as_str) == Some("diff"))
             .count()
     }
 
@@ -1232,7 +1535,7 @@ mod tests {
     fn status_runs(host: &MockHost) -> usize {
         host.process_runs()
             .iter()
-            .filter(|run| run.args.first().map(String::as_str) == Some("status"))
+            .filter(|run| git_args(&run.args).first().map(String::as_str) == Some("status"))
             .count()
     }
 
@@ -1281,7 +1584,7 @@ mod tests {
             state["cmdlog"]
                 .as_str()
                 .unwrap()
-                .contains("git status --porcelain=v1")
+                .contains("git -C /project status --porcelain=v1")
         );
         // The content region comes in its own messages, so a click does not
         // rebuild the page.
@@ -1389,7 +1692,7 @@ mod tests {
         assert!(
             host.process_runs()
                 .iter()
-                .any(|run| run.args.first().map(String::as_str) == Some("commit"))
+                .any(|run| git_args(&run.args).first().map(String::as_str) == Some("commit"))
         );
     }
 
@@ -1431,7 +1734,7 @@ mod tests {
             .unwrap();
         assert!(state_of(&plugin).error.is_none());
         assert!(host.process_runs().iter().any(|run| {
-            run.args.first().map(String::as_str) == Some("apply")
+            git_args(&run.args).first().map(String::as_str) == Some("apply")
                 && run.args.iter().any(|a| a == "--cached")
         }));
     }
@@ -1453,7 +1756,7 @@ mod tests {
         for expected in ["switch", "pull", "push"] {
             assert!(
                 runs.iter()
-                    .any(|run| run.args.first().map(String::as_str) == Some(expected)),
+                    .any(|run| git_args(&run.args).first().map(String::as_str) == Some(expected)),
                 "missing {expected}"
             );
         }
@@ -1761,10 +2064,10 @@ mod tests {
             .unwrap()
             .to_owned();
         for expected in [
-            "git add -- README.md",
-            "git commit -m ship",
-            "git pull",
-            "git push",
+            "git -C /project add -- README.md",
+            "git -C /project commit -m ship",
+            "git -C /project pull",
+            "git -C /project push",
         ] {
             assert!(log.contains(expected), "missing command {expected}");
         }
@@ -1835,7 +2138,7 @@ mod tests {
             state["cmdlog"]
                 .as_str()
                 .unwrap()
-                .contains("git add -- README.md"),
+                .contains("git -C /project add -- README.md"),
             "the full command log is still shown"
         );
     }
@@ -1869,7 +2172,7 @@ mod tests {
             .unwrap();
         let other_state = &plugin
             .projects
-            .get("/other")
+            .get(&key("/other"))
             .expect("the state of the other project")
             .state;
         assert!(
@@ -1947,5 +2250,288 @@ mod tests {
         let html = context["html"].as_str().unwrap();
         assert!(html.contains("data-line=\"0\""), "the lines are sent now");
         assert!(html.contains("data-line=\"4\""));
+    }
+
+    fn repositories(paths: &[&str]) -> Vec<RepositoryInfo> {
+        paths
+            .iter()
+            .map(|path| RepositoryInfo {
+                root: (*path).into(),
+                ..RepositoryInfo::default()
+            })
+            .collect()
+    }
+
+    fn repo_state<'a>(plugin: &'a Merge, root: &str, repo: &str) -> &'a State {
+        &plugin
+            .projects
+            .get(&(root.to_owned(), repo.to_owned()))
+            .expect("the state of the repository")
+            .state
+    }
+
+    #[test]
+    fn several_repositories_in_one_folder_are_offered_by_relative_path() {
+        let host = install_git_mock();
+        host.set_vcs_repositories(repositories(&[
+            "/project/team/zebra",
+            "/project/team/alpha",
+            "/parent",
+        ]));
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        let state = last_message(&host, "state");
+        assert_eq!(state["repo"].as_str(), Some("team/alpha"));
+        assert_eq!(state["repo_label"].as_str(), Some("team/alpha"));
+        let menu = state["repo_menu"].as_str().unwrap();
+        assert!(menu.contains(r#"data-act="switch-repo""#));
+        assert!(menu.contains(r#"data-value="team/alpha""#));
+        assert!(menu.contains(r#"data-value="team/zebra""#));
+        assert!(menu.contains(r#"title="/project/team/alpha""#));
+        assert!(
+            !menu.contains("/parent"),
+            "a repository enclosing the folder is not a subproject"
+        );
+        assert!(
+            host.process_runs()
+                .iter()
+                .any(|run| run.args[1] == "/project/team/alpha"),
+            "git runs in the chosen worktree"
+        );
+    }
+
+    #[test]
+    fn switching_repository_keeps_each_repositorys_state() {
+        let host = install_git_mock();
+        host.set_vcs_repositories(repositories(&["/project/a", "/project/b"]));
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"expand","sec":"wd","path":"README.md","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            repo_state(&plugin, "/project", "/project/a").expanded,
+            vec![(Section::Working, "README.md".to_owned())]
+        );
+
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"switch-repo","value":"b","request":"r9","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(last_message(&host, "state")["repo"].as_str(), Some("b"));
+        assert_eq!(last_message(&host, "done")["request"].as_str(), Some("r9"));
+        assert!(
+            repo_state(&plugin, "/project", "/project/b")
+                .expanded
+                .is_empty()
+        );
+        assert!(host.process_runs().iter().any(|run| {
+            run.args[1] == "/project/b"
+                && git_args(&run.args).first().map(String::as_str) == Some("status")
+        }));
+
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"switch-repo","value":"a","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            repo_state(&plugin, "/project", "/project/a").expanded,
+            vec![(Section::Working, "README.md".to_owned())],
+            "the other repository did not lose its expanded file"
+        );
+    }
+
+    #[test]
+    fn the_selected_repository_owns_paths_and_the_commit_draft() {
+        let host = install_git_mock();
+        host.set_vcs_repositories(repositories(&["/project/a", "/project/b"]));
+        host.set_commit_draft(Some(CommitDraft {
+            message: "draft".into(),
+            changes: vec![
+                CommitChange {
+                    repository: "/project/a".into(),
+                    path: "/project/a/a.rs".into(),
+                    ..CommitChange::default()
+                },
+                CommitChange {
+                    repository: "/project/b".into(),
+                    path: "/project/b/b.rs".into(),
+                    ..CommitChange::default()
+                },
+            ],
+            ..CommitDraft::default()
+        }));
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"switch-repo","value":"b","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let included = last_message(&host, "state")["included"].as_u64();
+        assert_eq!(
+            included,
+            Some(1),
+            "only the selected repository's draft is counted"
+        );
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"open-in-editor","path":"README.md","line":3,"msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        assert!(
+            host.opened_locations()
+                .iter()
+                .any(|(path, _, _)| path == "/project/b/README.md"),
+            "a file of the selected repository opens in that repository"
+        );
+    }
+
+    #[test]
+    fn a_draft_of_another_repository_does_not_prefill_the_message() {
+        let host = install_git_mock();
+        host.set_vcs_repositories(repositories(&["/project/a", "/project/b"]));
+        host.set_commit_draft(Some(CommitDraft {
+            message: "only A".into(),
+            changes: vec![CommitChange {
+                repository: "/project/a".into(),
+                path: "/project/a/a.rs".into(),
+                ..CommitChange::default()
+            }],
+            ..CommitDraft::default()
+        }));
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"switch-repo","value":"b","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            last_message(&host, "state")["message"].as_str(),
+            Some(""),
+            "the draft of A is not shown for B"
+        );
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"switch-repo","value":"a","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            last_message(&host, "state")["message"].as_str(),
+            Some("only A")
+        );
+    }
+
+    #[test]
+    fn the_dropdowns_hide_after_a_choice() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        let html = html_of(plugin.render(VIEW, None, &ctx).unwrap());
+        assert!(html.contains(r#"data-repos"#));
+        assert!(html.contains(r#"id="repo-menu""#));
+        assert!(html.contains(r#"id="branch-menu""#));
+        assert!(
+            html.contains("branchMenu.hidden=true") && html.contains("repoMenu.hidden=true"),
+            "choosing an item closes both dropdowns"
+        );
+    }
+
+    #[test]
+    fn pull_and_push_raise_the_call_budget_with_a_task() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        for id in ["pull", "push"] {
+            let raw = format!(r#"{{"t":"act","id":"{id}","msg":""}}"#);
+            plugin.handle(VIEW, action(&raw), &ctx).unwrap();
+        }
+        let tasks = host.tasks();
+        assert_eq!(tasks.len(), 2, "one task for each network action");
+        assert!(tasks[0].title.contains("Pull"));
+        assert!(tasks[1].title.contains("Push"));
+        assert!(tasks.iter().all(|task| task.reports.len() >= 2));
+        assert!(tasks.iter().all(|task| task.ended));
+    }
+
+    #[test]
+    fn expanding_many_files_runs_one_diff_per_section() {
+        let host = install_git_mock_with(FULL_DIFF);
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        for raw in [
+            r#"{"t":"act","id":"expand","sec":"wd","path":"README.md","msg":""}"#,
+            r#"{"t":"act","id":"expand","sec":"staged","path":"lib.rs","msg":""}"#,
+        ] {
+            plugin.handle(VIEW, action(raw), &ctx).unwrap();
+        }
+        assert_eq!(
+            diff_runs(&host),
+            2,
+            "one full diff per section, not one process per file"
+        );
+        let inline = messages(&host, "inline");
+        assert!(inline.iter().any(|item| item["path"] == "README.md"));
+        assert!(inline.iter().any(|item| item["path"] == "lib.rs"));
+        let html: String = messages(&host, "chunk")
+            .iter()
+            .map(|chunk| chunk["html"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert!(html.contains("new"), "the working file's diff is split out");
+        assert!(
+            html.contains("after"),
+            "the staged file's diff is split out"
+        );
+    }
+
+    #[test]
+    fn an_oversized_diff_offers_the_editor_instead_of_rows() {
+        let mut diff = String::from(
+            "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n+",
+        );
+        diff.push_str(&"x".repeat(MAX_DIFF_BYTES + 1));
+        diff.push('\n');
+        let host = install_git_mock_with(&diff);
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"expand","sec":"wd","path":"README.md","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let html: String = messages(&host, "chunk")
+            .iter()
+            .map(|chunk| chunk["html"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert!(html.contains("diff-limit"));
+        assert!(html.contains(r#"data-act="open-in-editor""#));
+        assert!(!html.contains(r#"data-act="stage-hunk""#));
     }
 }

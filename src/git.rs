@@ -1,7 +1,9 @@
 //! Git access for the Merge side bar.
 //!
-//! All commands run through the approved `git` program in the project root,
-//! which requires the high-risk `process:git` capability and `project.read`.
+//! All commands run through the approved `git` program, which requires the
+//! high-risk `process:git` capability and `project.read`. The host starts the
+//! process in the project root, so a command for another worktree is prefixed
+//! with `-C <repo>`; a project can contain several git repositories.
 //! [`Git`] keeps the exact commands it executed so the view can show them.
 
 use openidea_plugin::{Error, Project};
@@ -141,11 +143,27 @@ pub struct PatchFile {
     pub hunks: Vec<Hunk>,
 }
 
+impl PatchFile {
+    /// The size of the patch as text, used to skip huge diffs before rendering.
+    pub fn byte_len(&self) -> usize {
+        let mut size: usize = self.meta.iter().map(|line| line.len() + 1).sum();
+        for hunk in &self.hunks {
+            size += hunk.header.len() + 1;
+            for line in &hunk.lines {
+                size += line.content.len() + 1;
+            }
+        }
+        size
+    }
+}
+
 /// A parsed `git diff` patch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Patch {
     /// One entry per file in the diff.
     pub files: Vec<PatchFile>,
+    /// The file's diff was too large to render; the view offers the editor.
+    pub oversized: bool,
 }
 
 /// An empty file section, used when a diff had no hunks.
@@ -352,7 +370,76 @@ pub fn parse_patch(diff: &str) -> Patch {
     if !meta.is_empty() || !hunks.is_empty() {
         files.push(PatchFile { meta, hunks });
     }
-    Patch { files }
+    Patch {
+        files,
+        oversized: false,
+    }
+}
+
+/// Decode a path git wrote with C-style quotes, as it does for names with
+/// spaces or non-ASCII characters.
+fn unquote_path(raw: &str) -> String {
+    let raw = raw.trim();
+    if !raw.starts_with('"') || !raw.ends_with('"') {
+        return raw.to_owned();
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(first @ '0'..='7') => {
+                let mut value = first.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    let Some(next) = chars.peek().and_then(|ch| ch.to_digit(8)) else {
+                        break;
+                    };
+                    value = value * 8 + next;
+                    chars.next();
+                }
+                if let Some(ch) = char::from_u32(value) {
+                    out.push(ch);
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// The path of a file in a full `git diff`, from its `+++` / `---` header.
+/// The `a/` and `b/` prefixes git adds are removed.
+pub fn patch_file_path(file: &PatchFile) -> Option<String> {
+    let plus = file
+        .meta
+        .iter()
+        .find_map(|line| line.strip_prefix("+++ "))?;
+    let minus = file.meta.iter().find_map(|line| line.strip_prefix("--- "));
+    let raw = if plus.trim() == "/dev/null" {
+        minus?
+    } else {
+        plus
+    };
+    let path = unquote_path(raw);
+    for prefix in ["b/", "a/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return Some(rest.to_owned());
+        }
+    }
+    Some(path)
 }
 
 /// What a line of a hunk becomes in the generated patch.
@@ -553,13 +640,16 @@ fn describe_command(args: &[&str]) -> String {
 /// Runs git commands for one render or action and records their exact text.
 pub struct Git<'a> {
     project: &'a Project,
+    /// The worktree the commands run in. Empty means the project root.
+    repo: String,
     pub commands: Vec<String>,
 }
 
 impl<'a> Git<'a> {
-    pub fn new(project: &'a Project) -> Self {
+    pub fn new(project: &'a Project, repo: &str) -> Self {
         Self {
             project,
+            repo: repo.trim_end_matches(['/', '\\']).to_owned(),
             commands: Vec::new(),
         }
     }
@@ -569,13 +659,21 @@ impl<'a> Git<'a> {
     }
 
     pub fn run_with_stdin(&mut self, args: &[&str], stdin: Option<&str>) -> Result<String, Error> {
-        self.commands.push(describe_command(args));
-        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        // `run_process` always starts in the project root. `-C` selects the
+        // worktree of this view, also when several are mapped in one folder.
+        let mut full: Vec<&str> = Vec::with_capacity(args.len() + 2);
+        if !self.repo.is_empty() {
+            full.push("-C");
+            full.push(&self.repo);
+        }
+        full.extend_from_slice(args);
+        self.commands.push(describe_command(&full));
+        let owned: Vec<String> = full.iter().map(|arg| (*arg).to_owned()).collect();
         let output = self.project.run_process("git", &owned, stdin)?;
         if output.status != Some(0) {
             let detail = output.stderr.trim();
             return Err(Error::Failed(if detail.is_empty() {
-                format!("{} failed", describe_command(args))
+                format!("{} failed", describe_command(&full))
             } else {
                 detail.to_owned()
             }));
@@ -632,6 +730,19 @@ impl<'a> Git<'a> {
             args.push("-w");
         }
         args.extend(["--", path]);
+        self.run(&args)
+    }
+
+    /// One command for the whole working tree or index. The caller splits the
+    /// patch by path, so expanding N files does not spawn N git processes.
+    pub fn diff_all(&mut self, section: Section, ignore_whitespace: bool) -> Result<String, Error> {
+        let mut args = vec!["diff"];
+        if section == Section::Staged {
+            args.push("--cached");
+        }
+        if ignore_whitespace {
+            args.push("-w");
+        }
         self.run(&args)
     }
 
@@ -936,6 +1047,20 @@ mod tests {
         let built = build_partial_patch(&patch, 1, 0, &[]).unwrap();
         assert!(built.starts_with("diff --git a/b.txt b/b.txt\n"));
         assert!(built.contains("-three"));
+    }
+
+    #[test]
+    fn reads_the_path_of_a_quoted_file_from_a_full_diff() {
+        let diff = concat!(
+            "diff --git \"a/a b.txt\" \"b/a b.txt\"\n",
+            "--- \"a/a b.txt\"\n",
+            "+++ \"b/a b.txt\"\n",
+            "@@ -1 +1 @@\n",
+            "-one\n",
+            "+two\n",
+        );
+        let patch = parse_patch(diff);
+        assert_eq!(patch_file_path(&patch.files[0]).as_deref(), Some("a b.txt"));
     }
 
     /// Whether the real `git` can be run.
