@@ -1058,6 +1058,27 @@ impl Merge {
         Some(key)
     }
 
+    /// Re-read the repository and send the new state to the page.
+    ///
+    /// Both the toolbar command and the button of the view use this path.
+    /// Resetting only the page cache leaves the parsed status stale: a file
+    /// staged and then edited stays out of the working group until `git
+    /// status` runs again.
+    fn refresh_state(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        if let Some(project) = ctx.project() {
+            let root = project_root(&project);
+            self.repos
+                .insert(root.clone(), discover_repos(&project, &root));
+        }
+        if let Some(key) = self.focus(ctx) {
+            let entry = self.projects.entry(key).or_default();
+            entry.state.files_dirty = true;
+            entry.state.meta_dirty = true;
+            entry.state.diffs_dirty = true;
+        }
+        self.push_state(ctx)
+    }
+
     /// Send the whole state to the page.
     ///
     /// The document of the view never changes, so the IDE keeps the frame
@@ -1156,20 +1177,7 @@ impl Plugin for Merge {
     ) -> Result<Option<String>, Error> {
         match id {
             "refresh" => {
-                // A refresh also finds repositories added to the folder.
-                if let Some(project) = ctx.project() {
-                    let root = project_root(&project);
-                    self.repos
-                        .insert(root.clone(), discover_repos(&project, &root));
-                }
-                // The refresh reads the repository again.
-                if let Some(key) = self.focus(ctx) {
-                    let entry = self.projects.entry(key).or_default();
-                    entry.state.files_dirty = true;
-                    entry.state.meta_dirty = true;
-                    entry.state.diffs_dirty = true;
-                }
-                self.push_state(ctx)?;
+                self.refresh_state(ctx)?;
                 Ok(Some("Merge refreshed.".into()))
             }
             "open" => {
@@ -1250,7 +1258,7 @@ impl Views for Merge {
             return Ok(());
         }
         match event {
-            ViewEvent::Button(id) if id == "refresh" => self.push_state(ctx)?,
+            ViewEvent::Button(id) if id == "refresh" => self.refresh_state(ctx)?,
             ViewEvent::Message(raw) => {
                 let Some(message) = protocol::parse(&raw) else {
                     return Ok(());
@@ -1259,11 +1267,12 @@ impl Views for Merge {
                     // The frame is ready and asks for the state.
                     Message::Ready => {
                         self.view_ready = true;
-                        // The page is new, so it needs everything again.
+                        // The page is new, so it needs everything again,
+                        // including a fresh read of the repository.
                         if let Some(key) = self.focus(ctx) {
                             self.projects.entry(key).or_default().sent = Sent::default();
                         }
-                        self.push_state(ctx)?;
+                        self.refresh_state(ctx)?;
                     }
                     // Typing must not re-render: that would drop keyboard focus.
                     Message::Text(text) => {
@@ -1388,6 +1397,7 @@ mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
     use openidea_plugin::{CommitChange, CommitDraft, ProcessOutput, RepositoryInfo};
+    use std::sync::{Arc, Mutex};
 
     const PATCH: &str = concat!(
         "diff --git a/README.md b/README.md\n",
@@ -1470,6 +1480,50 @@ mod tests {
             })
         });
         host
+    }
+
+    /// A mock host whose `git status` can change between reads.
+    fn install_git_mock_with_status(status: Arc<Mutex<String>>) -> MockHost {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "vcs.read",
+            "events",
+            "process:git",
+            "clipboard",
+        ]);
+        host.on_process("git", move |args, _| {
+            let args = git_args(&args);
+            let output = match args.first().map(String::as_str) {
+                Some("status") => status.lock().unwrap().clone(),
+                Some("rev-parse") => "master\n".to_owned(),
+                Some("for-each-ref") => "main\nmaster\n".to_owned(),
+                Some("var") => "fanjx <f@example.com> 1700000000 +0000\n".to_owned(),
+                Some("diff") => PATCH.to_owned(),
+                _ => String::new(),
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: output,
+                stderr: String::new(),
+            })
+        });
+        host
+    }
+
+    /// The paths the page currently has in a file group.
+    fn paths_in_group(host: &MockHost, section: &str) -> Vec<String> {
+        messages(host, "files")
+            .into_iter()
+            .filter(|message| message["sec"] == section)
+            .last()
+            .and_then(|message| message["items"].as_array().cloned())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item["path"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn html_of(view: View) -> String {
@@ -2533,5 +2587,61 @@ mod tests {
         assert!(html.contains("diff-limit"));
         assert!(html.contains(r#"data-act="open-in-editor""#));
         assert!(!html.contains(r#"data-act="stage-hunk""#));
+    }
+
+    #[test]
+    fn the_view_refresh_button_rereads_the_status() {
+        let status = Arc::new(Mutex::new("M  README.md\0".to_owned()));
+        let host = install_git_mock_with_status(Arc::clone(&status));
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        let before = status_runs(&host);
+        assert!(
+            !paths_in_group(&host, "wd")
+                .iter()
+                .any(|path| path == "README.md"),
+            "a staged-only file starts outside the working group"
+        );
+
+        *status.lock().unwrap() = "MM README.md\0".to_owned();
+        plugin
+            .handle(VIEW, ViewEvent::Button("refresh".into()), &ctx)
+            .unwrap();
+
+        assert!(status_runs(&host) > before, "the button re-runs git status");
+        assert!(
+            paths_in_group(&host, "wd")
+                .iter()
+                .any(|path| path == "README.md"),
+            "the edited file is added to the working group"
+        );
+    }
+
+    #[test]
+    fn reopening_the_view_rereads_the_status() {
+        let status = Arc::new(Mutex::new("M  README.md\0".to_owned()));
+        let host = install_git_mock_with_status(Arc::clone(&status));
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        let before = status_runs(&host);
+
+        *status.lock().unwrap() = "MM README.md\0".to_owned();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+
+        assert!(status_runs(&host) > before, "reopening re-runs git status");
+        assert!(
+            paths_in_group(&host, "wd")
+                .iter()
+                .any(|path| path == "README.md"),
+            "the edited file is added to the working group"
+        );
     }
 }

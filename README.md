@@ -9,20 +9,6 @@
 
 ![右键菜单](image-2.png)
 
-Precise and Flexible
-Commit exactly what you want with line-by-line and hunk staging. Select one or more lines to split hunks into multiple changes.
-
-Sublime Highlighting
-With the power of Sublime Text syntax highlighting, you can understand exactly what's been changed in a commit. With over 40 supported languages out of the box, and automatic loading of installed third-party syntaxes, we've got you covered.
-
-Real Git
-When you're using Sublime Merge, you're using Git. View the exact Git commands you're using, and seamlessly transition between the command line and Sublime Merge.
-
-默认折叠未更改内容
-
-支持中英文
-
-
 # 代码规范：
 https://google.github.io/styleguide/rustguide.html
 
@@ -106,19 +92,6 @@ openidea-plugin link
 其中 `src/git.rs` 的一组测试会在 `target/merge-git-tests/` 下建临时仓库并调用**真实 git**，
 直接比对索引里的字节，覆盖：末尾换行缺失（单侧 / 双侧）、CRLF 文件、只选中 hunk 的一部分、
 以及看起来像文件头的行。运行这些测试需要本机有 `git`。
-
-
-
-# 发布
-```sh
-openidea-plugin pack . --key <私钥> --publisher jackhb1999 --out jackhb1999.merge-0.2.3.oiplugin
-```
-https://github.com/jackhb1999/merge 更新代码，发布版本
-将发布更新到 https://github.com/jackhb1999/openidea-plugins 后，发起 PR 合并到主分支（https://github.com/l0ng-ai/openidea-plugins）。
-
-
-
-
 
 # 优化
 所有 git 操作都走 process:git 跑真实 git 子进程，且“每次动作成功后清空缓存、强制重新下发工作区/暂存区文件列表”。对照 OpenIDEA 的插件运行时模型，「卡」的根源基本能锁定。
