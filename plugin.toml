@@ -12,7 +12,7 @@ wasm = "dist/plugin.wasm"
 activation = ["on-view:merge", "on-event:vcs-changed", "on-event:file-saved", "on-event:files-changed", "on-command:*"]
 
 [capabilities]
-required = ["project.read", "vcs.read", "events", "process:git"]
+required = ["project.read", "vcs.read", "events", "process:git", "storage"]
 optional = ["clipboard"]
 
 [[contributes.views]]

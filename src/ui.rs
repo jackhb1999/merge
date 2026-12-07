@@ -34,6 +34,10 @@ pub struct RenderInput<'a> {
     pub remote_branches: &'a [String],
     /// The upstream of the current branch, when one is configured.
     pub upstream: Option<&'a str>,
+    /// The pull branch chosen earlier for this repository and local branch.
+    pub pull_selection: Option<&'a str>,
+    /// The push branch chosen earlier for this repository and local branch.
+    pub push_selection: Option<&'a str>,
     pub author: &'a str,
     pub entries: &'a [Entry],
     pub active_tab: &'a str,
@@ -520,8 +524,16 @@ pub fn render_regions(input: &RenderInput<'_>) -> Regions {
     Regions {
         branch: esc(input.branch),
         branch_menu: render_branch_menu(input),
-        pull_menu: render_remote_menu(input, default_pull_branch(input)),
-        push_menu: render_remote_menu(input, default_push_branch(input)),
+        pull_menu: render_remote_menu(
+            input,
+            default_pull_branch(input),
+            input.pull_selection,
+        ),
+        push_menu: render_remote_menu(
+            input,
+            default_push_branch(input),
+            input.push_selection,
+        ),
         ctx: render_menu(input),
         tabs: render_tabs(input),
         commit: format!(
@@ -593,10 +605,24 @@ fn default_push_branch<'a>(input: &RenderInput<'a>) -> Option<&'a str> {
 }
 
 /// The options of a pull or push branch selector.
-fn render_remote_menu(input: &RenderInput<'_>, default: Option<&str>) -> String {
+fn render_remote_menu(
+    input: &RenderInput<'_>,
+    default: Option<&str>,
+    saved: Option<&str>,
+) -> String {
+    // A stored choice wins only while the branch still exists. A deleted
+    // remote branch falls back to the upstream / same-name default.
+    let chosen = saved
+        .filter(|value| {
+            input
+                .remote_branches
+                .iter()
+                .any(|branch| branch.as_str() == *value)
+        })
+        .or(default);
     let mut out = String::new();
     for branch in input.remote_branches {
-        let selected = if Some(branch.as_str()) == default {
+        let selected = if Some(branch.as_str()) == chosen {
             " selected"
         } else {
             ""
@@ -672,6 +698,8 @@ mod tests {
             branches,
             remote_branches: &[],
             upstream: None,
+            pull_selection: None,
+            push_selection: None,
             author: "fanjx <f@example.com>",
             entries,
             active_tab: "summary",
@@ -842,6 +870,52 @@ mod tests {
         let empty = render_regions(&input(s, &entries, &branches, &commands));
         assert!(empty.pull_menu.contains("No remote branches"));
         assert!(empty.push_menu.contains("No remote branches"));
+    }
+
+    #[test]
+    fn saved_remote_branch_choices_win_and_stale_choices_fall_back() {
+        let s = strings("en");
+        let entries: Vec<Entry> = Vec::new();
+        let branches: Vec<String> = Vec::new();
+        let commands: Vec<String> = Vec::new();
+        let remotes = vec![
+            "origin/main".to_owned(),
+            "origin/master".to_owned(),
+            "upstream/master".to_owned(),
+        ];
+        let mut data = input(s, &entries, &branches, &commands);
+        data.remote_branches = &remotes;
+        data.upstream = Some("upstream/master");
+        data.pull_selection = Some("origin/main");
+        data.push_selection = Some("upstream/master");
+
+        let regions = render_regions(&data);
+        assert!(
+            regions
+                .pull_menu
+                .contains("<option value=\"origin/main\" selected>origin/main</option>")
+        );
+        assert!(
+            regions
+                .push_menu
+                .contains("<option value=\"upstream/master\" selected>upstream/master</option>")
+        );
+
+        data.pull_selection = Some("origin/deleted");
+        data.push_selection = Some("origin/deleted");
+        let regions = render_regions(&data);
+        assert!(
+            regions
+                .pull_menu
+                .contains("<option value=\"upstream/master\" selected>upstream/master</option>"),
+            "a stale pull choice falls back to upstream"
+        );
+        assert!(
+            regions
+                .push_menu
+                .contains("<option value=\"origin/master\" selected>origin/master</option>"),
+            "a stale push choice falls back to the same-name branch"
+        );
     }
 
     #[test]

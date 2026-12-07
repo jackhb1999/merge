@@ -39,6 +39,18 @@ const MAX_DIFF_BYTES: usize = 4 << 20;
 /// A whole `git diff` above this size is discarded before parsing.
 const MAX_FULL_DIFF_BYTES: usize = 16 << 20;
 
+/// The storage prefix of the pull/push branch choices.
+const REMOTE_BRANCH_PREFIX: &str = "merge.remote-branch";
+
+/// Save a choice under the repository and local branch it belongs to. JSON
+/// encoding keeps the key unambiguous when a path or branch contains `:`.
+fn remote_branch_key(kind: &str, repo: &str, branch: &str) -> String {
+    format!(
+        "{REMOTE_BRANCH_PREFIX}.{kind}.{}",
+        serde_json::to_string(&(repo, branch)).unwrap_or_default()
+    )
+}
+
 /// The state of one project.
 #[derive(Debug)]
 struct State {
@@ -62,6 +74,10 @@ struct State {
     remote_branches: Vec<String>,
     /// The upstream of the current branch, when one is configured.
     upstream: Option<String>,
+    /// The pull branch saved for this repository and local branch.
+    pull_branch: Option<String>,
+    /// The push branch saved for this repository and local branch.
+    push_branch: Option<String>,
     /// The author of the last read.
     author: String,
     /// The diffs that were read, so a click does not run `git diff` again.
@@ -93,11 +109,55 @@ impl Default for State {
             branches: Vec::new(),
             remote_branches: Vec::new(),
             upstream: None,
+            pull_branch: None,
+            push_branch: None,
             author: String::new(),
             diffs: Vec::new(),
             diffs_dirty: true,
             files_dirty: true,
             meta_dirty: true,
+        }
+    }
+}
+
+impl State {
+    /// Load the choices saved for this repository and local branch. A missing
+    /// or denied store simply leaves the default choice in place.
+    fn load_remote_branches(&mut self, repo: &str) {
+        self.pull_branch = host::storage::get(&remote_branch_key("pull", repo, &self.branch))
+            .ok()
+            .flatten()
+            .filter(|value| !value.is_empty());
+        self.push_branch = host::storage::get(&remote_branch_key("push", repo, &self.branch))
+            .ok()
+            .flatten()
+            .filter(|value| !value.is_empty());
+    }
+
+    /// Remember one choice for this repository and local branch.
+    fn save_remote_branch(&mut self, kind: &str, repo: &str, value: &str) {
+        let value = value.trim().to_owned();
+        if value.is_empty() {
+            return;
+        }
+        // A denied store must not stop the git action that follows.
+        let _ = host::storage::set(&remote_branch_key(kind, repo, &self.branch), &value);
+        if kind == "pull" {
+            self.pull_branch = Some(value);
+        } else {
+            self.push_branch = Some(value);
+        }
+    }
+
+    /// Save the branch of a selector change or a pull/push action.
+    fn save_action_branch(&mut self, action: &Action, repo: &str) {
+        let kind = match action.id.as_str() {
+            "pull" | "pull-branch" => "pull",
+            "push" | "push-branch" => "push",
+            _ => return,
+        };
+        if let Some(value) = action.value.as_deref() {
+            self.save_remote_branch(kind, repo, value);
         }
     }
 }
@@ -474,6 +534,7 @@ impl State {
             self.remote_branches = git.remote_branches().unwrap_or_default();
             self.upstream = git.upstream().unwrap_or_default();
             self.author = git.author().unwrap_or_default();
+            self.load_remote_branches(repo);
             self.meta_dirty = false;
         }
 
@@ -620,6 +681,8 @@ impl State {
             branches: &snapshot.branches,
             remote_branches: &snapshot.remote_branches,
             upstream: snapshot.upstream.as_deref(),
+            pull_selection: self.pull_branch.as_deref(),
+            push_selection: self.push_branch.as_deref(),
             author: &snapshot.author,
             entries: &snapshot.entries,
             active_tab: &self.active_tab,
@@ -761,7 +824,12 @@ impl State {
                 host::open_location(&absolute, line, 0)?;
                 return Ok(false);
             }
-            // The branch menu is opened by the page itself.
+            // The branch menu is opened by the page itself. A remote branch
+            // choice is only persisted: the page already changed the select.
+            "pull-branch" | "push-branch" => {
+                self.save_action_branch(action, repo);
+                return Ok(false);
+            }
             "branches" => return Ok(false),
             _ => {}
         }
@@ -769,21 +837,21 @@ impl State {
         let project = ctx
             .project()
             .ok_or_else(|| Error::Failed("Open a project first.".into()))?;
+        self.save_action_branch(action, repo);
         let mut git = Git::new(&project, repo);
         let outcome = run_git_action(&mut git, action, &self.message, self.hide_whitespace);
         self.record_commands(std::mem::take(&mut git.commands));
-        outcome?;
-        // The repository changed, so the files and the diffs must be read
-        // again. The page cache is cleared too: commit, push and pull must
-        // resend both file lists even when a group looks unchanged, otherwise
-        // committed files can stay in the staged area.
+        // A git action can have changed the repository even when the host
+        // reports a failure or times out: a commit may land after the process
+        // call returned. Never reuse the cached files or diffs in that case.
         *sent = Sent::default();
         self.files_dirty = true;
         self.meta_dirty = true;
         self.diffs_dirty = true;
-        if action.id == "commit" {
+        if action.id == "commit" && outcome.is_ok() {
             self.message.clear();
         }
+        outcome?;
         Ok(true)
     }
 
@@ -1478,6 +1546,7 @@ mod tests {
             "vcs.read",
             "events",
             "process:git",
+            "storage",
             "clipboard",
         ]);
         host.on_process("git", move |args, _| {
@@ -1518,6 +1587,7 @@ mod tests {
             "vcs.read",
             "events",
             "process:git",
+            "storage",
             "clipboard",
         ]);
         host.on_process("git", move |args, _| {
@@ -1560,6 +1630,7 @@ mod tests {
             "vcs.read",
             "events",
             "process:git",
+            "storage",
             "clipboard",
         ]);
         host.on_process("git", move |args, _| {
@@ -1731,6 +1802,59 @@ mod tests {
             messages(&host, "chunk").is_empty(),
             "no inline diff until expanded"
         );
+    }
+
+    #[test]
+    fn remote_branch_choices_are_saved_per_repository_and_branch() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"pull-branch","value":"upstream/feature","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"push-branch","value":"origin/main","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let storage = host.storage();
+        assert_eq!(
+            storage
+                .get(&remote_branch_key("pull", "/project", "master"))
+                .map(String::as_str),
+            Some("upstream/feature")
+        );
+        assert_eq!(
+            storage
+                .get(&remote_branch_key("push", "/project", "master"))
+                .map(String::as_str),
+            Some("origin/main")
+        );
+
+        // A new plugin instance is a new session: the restored choice wins
+        // over the upstream and same-name defaults.
+        let mut reopened = Merge::default();
+        reopened
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        let state = last_message(&host, "state");
+        assert!(state["pull_menu"]
+            .as_str()
+            .unwrap()
+            .contains("<option value=\"upstream/feature\" selected>"));
+        assert!(state["push_menu"]
+            .as_str()
+            .unwrap()
+            .contains("<option value=\"origin/main\" selected>"));
     }
 
     #[test]
@@ -2278,6 +2402,79 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_out_commit_still_refreshes_the_file_lists() {
+        let status = Arc::new(Mutex::new(" M README.md\0".to_owned()));
+        let runtime_status = Arc::clone(&status);
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "vcs.read",
+            "events",
+            "process:git",
+            "storage",
+            "clipboard",
+        ]);
+        host.on_process("git", move |args, _| {
+            let args = git_args(&args);
+            if args.first().map(String::as_str) == Some("commit") {
+                // The host timed out, but the commit landed before it did.
+                *runtime_status.lock().unwrap() = String::new();
+                return Err(Error::Failed("git timed out after 4.7472542s".into()));
+            }
+            let output = match args.first().map(String::as_str) {
+                Some("status") => runtime_status.lock().unwrap().clone(),
+                Some("rev-parse") => "master\n".to_owned(),
+                Some("for-each-ref") => {
+                    if args.iter().any(|arg| arg.as_str() == "refs/remotes/") {
+                        String::new()
+                    } else {
+                        "master\n".to_owned()
+                    }
+                }
+                Some("var") => "fanjx <f@example.com> 1700000000 +0000\n".to_owned(),
+                _ => String::new(),
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: output,
+                stderr: String::new(),
+            })
+        });
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        assert!(
+            paths_in_group(&host, "wd")
+                .iter()
+                .any(|path| path == "README.md"),
+            "the file starts in the working group"
+        );
+
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"commit","msg":"ship"}"#),
+                &ctx,
+            )
+            .unwrap();
+        let state = last_message(&host, "state");
+        assert!(
+            state["status"]
+                .as_str()
+                .unwrap()
+                .contains("git timed out after 4.7472542s"),
+            "the timeout is still reported"
+        );
+        assert!(
+            !paths_in_group(&host, "wd")
+                .iter()
+                .any(|path| path == "README.md"),
+            "the timed-out commit still refreshed the working files"
+        );
+    }
+
+    #[test]
     fn a_failed_action_also_reports_done() {
         let host = install_git_mock();
         let ctx = host.invocation();
@@ -2729,6 +2926,7 @@ mod tests {
             "vcs.read",
             "events",
             "process:git",
+            "storage",
             "clipboard",
         ]);
         host.on_process("git", move |args, _| {

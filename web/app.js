@@ -4,6 +4,7 @@
   var branchMenu=document.getElementById('branch-menu');
   var repoMenu=document.getElementById('repo-menu');
   var shownRepo='';
+  var shownBranch='';
   var content=document.getElementById('content');
   var ctxTarget=null;
   var acked=false;
@@ -204,6 +205,12 @@
     else if(e.key.toLowerCase()==='c'){ if(ctxTarget){ handleMenu('copy'); e.preventDefault(); } }
   });
   if(msg){ msg.addEventListener('input',function(){ send({t:'msg',v:this.value}); }); }
+  ['pull-branch','push-branch'].forEach(function(id){
+    var el=document.getElementById(id);
+    // Save the choice as soon as it changes, so the next session restores it
+    // even if the user does not press Pull or Push afterwards.
+    if(el){ el.addEventListener('change',function(){ send({t:'act',id:id,value:el.value,msg:msg?msg.value:''}); }); }
+  });
   // The content region is patched, never rebuilt: the page keeps the scroll
   // position, the selection and the focus, so the view does not flash.
   function resetContent(m,force){
@@ -540,13 +547,28 @@
       tabs[i].classList.toggle('active', tabs[i].getAttribute('data-tab')===key);
     }
   }
+  function resetRemoteSelects(){
+    ['pull-branch','push-branch'].forEach(function(id){
+      var el=document.getElementById(id);
+      if(el){ el.value=''; el._html=null; }
+    });
+  }
   function applyState(d){
     acked=true;
+    var switched=false;
     if(typeof d.repo==='string' && d.repo!==shownRepo){
       // A different repository must not keep the previous one's rows.
       shownRepo=d.repo;
       resetContent('summary',true);
+      switched=true;
     }
+    if(typeof d.branch==='string' && d.branch!==shownBranch){
+      shownBranch=d.branch;
+      switched=true;
+    }
+    // Choices are stored per repository and branch: never carry the old
+    // selection into a different one, even when the branch name still exists.
+    if(switched){ resetRemoteSelects(); }
     setHtml('repo-label',d.repo_label);
     setHtml('repo-menu',d.repo_menu);
     setHtml('branch-label',d.branch);
