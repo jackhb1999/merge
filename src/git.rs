@@ -379,24 +379,50 @@ pub fn parse_patch(diff: &str) -> Patch {
 /// Decode a path git wrote with C-style quotes, as it does for names with
 /// spaces or non-ASCII characters.
 fn unquote_path(raw: &str) -> String {
+    /// Decode a run of octal escapes: git writes non-ASCII path bytes, not
+    /// Unicode scalar values, as `\nnn`.
+    fn flush(out: &mut String, escaped: &mut Vec<u8>) {
+        if !escaped.is_empty() {
+            out.push_str(&String::from_utf8_lossy(escaped.as_slice()));
+            escaped.clear();
+        }
+    }
+
     let raw = raw.trim();
     if !raw.starts_with('"') || !raw.ends_with('"') {
         return raw.to_owned();
     }
     let inner = &raw[1..raw.len() - 1];
     let mut out = String::with_capacity(inner.len());
+    let mut escaped: Vec<u8> = Vec::new();
     let mut chars = inner.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch != '\\' {
+            flush(&mut out, &mut escaped);
             out.push(ch);
             continue;
         }
         match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
+            Some('n') => {
+                flush(&mut out, &mut escaped);
+                out.push('\n');
+            }
+            Some('t') => {
+                flush(&mut out, &mut escaped);
+                out.push('\t');
+            }
+            Some('r') => {
+                flush(&mut out, &mut escaped);
+                out.push('\r');
+            }
+            Some('"') => {
+                flush(&mut out, &mut escaped);
+                out.push('"');
+            }
+            Some('\\') => {
+                flush(&mut out, &mut escaped);
+                out.push('\\');
+            }
             Some(first @ '0'..='7') => {
                 let mut value = first.to_digit(8).unwrap_or(0);
                 for _ in 0..2 {
@@ -406,17 +432,20 @@ fn unquote_path(raw: &str) -> String {
                     value = value * 8 + next;
                     chars.next();
                 }
-                if let Some(ch) = char::from_u32(value) {
-                    out.push(ch);
-                }
+                escaped.push(value as u8);
             }
             Some(other) => {
+                flush(&mut out, &mut escaped);
                 out.push('\\');
                 out.push(other);
             }
-            None => out.push('\\'),
+            None => {
+                flush(&mut out, &mut escaped);
+                out.push('\\');
+            }
         }
     }
+    flush(&mut out, &mut escaped);
     out
 }
 
@@ -1061,6 +1090,23 @@ mod tests {
         );
         let patch = parse_patch(diff);
         assert_eq!(patch_file_path(&patch.files[0]).as_deref(), Some("a b.txt"));
+    }
+
+    #[test]
+    fn reads_the_path_of_a_quoted_utf8_file_from_a_full_diff() {
+        let diff = concat!(
+            "diff --git \"a/\\344\\270\\255\\346\\226\\207.txt\" \"b/\\344\\270\\255\\346\\226\\207.txt\"\n",
+            "--- \"a/\\344\\270\\255\\346\\226\\207.txt\"\n",
+            "+++ \"b/\\344\\270\\255\\346\\226\\207.txt\"\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+AFTER_CONTENT_SENTINEL\n",
+        );
+        let patch = parse_patch(diff);
+        assert_eq!(
+            patch_file_path(&patch.files[0]).as_deref(),
+            Some("中文.txt")
+        );
     }
 
     /// Whether the real `git` can be run.

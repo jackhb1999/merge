@@ -1510,6 +1510,36 @@ mod tests {
         host
     }
 
+    /// A mock host with fixed `git status` and `git diff` output.
+    fn install_git_mock_with_status_and_diff(status: &str, diff: &str) -> MockHost {
+        let status = status.to_owned();
+        let diff = diff.to_owned();
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "vcs.read",
+            "events",
+            "process:git",
+            "clipboard",
+        ]);
+        host.on_process("git", move |args, _| {
+            let args = git_args(&args);
+            let output = match args.first().map(String::as_str) {
+                Some("status") => status.clone(),
+                Some("rev-parse") => "master\n".to_owned(),
+                Some("for-each-ref") => "main\nmaster\n".to_owned(),
+                Some("var") => "fanjx <f@example.com> 1700000000 +0000\n".to_owned(),
+                Some("diff") => diff.clone(),
+                _ => String::new(),
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: output,
+                stderr: String::new(),
+            })
+        });
+        host
+    }
+
     /// The paths the page currently has in a file group.
     fn paths_in_group(host: &MockHost, section: &str) -> Vec<String> {
         messages(host, "files")
@@ -2643,5 +2673,51 @@ mod tests {
                 .any(|path| path == "README.md"),
             "the edited file is added to the working group"
         );
+    }
+
+    #[test]
+    fn a_git_quoted_utf8_path_gets_its_worktree_diff_in_the_view() {
+        // A staged file that was edited again: git status -z reports the real
+        // UTF-8 name, while the default core.quotePath=true quotes the diff
+        // header as octal UTF-8 bytes.
+        let diff = concat!(
+            "diff --git \"a/\\344\\270\\255\\346\\226\\207.txt\" \"b/\\344\\270\\255\\346\\226\\207.txt\"\n",
+            "--- \"a/\\344\\270\\255\\346\\226\\207.txt\"\n",
+            "+++ \"b/\\344\\270\\255\\346\\226\\207.txt\"\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+AFTER_CONTENT_SENTINEL\n",
+        );
+        let host = install_git_mock_with_status_and_diff("MM 中文.txt\0", diff);
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        assert!(
+            paths_in_group(&host, "wd")
+                .iter()
+                .any(|path| path == "中文.txt"),
+            "the quoted path must match the status path"
+        );
+
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"expand","sec":"wd","path":"中文.txt","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+
+        let html: String = messages(&host, "chunk")
+            .iter()
+            .map(|chunk| chunk["html"].as_str().unwrap_or_default())
+            .collect();
+        assert!(
+            html.contains("AFTER_CONTENT_SENTINEL"),
+            "the full diff must be split to the real UTF-8 path"
+        );
+        assert!(html.contains(r#"data-act="stage-hunk""#));
+        assert!(!html.contains("No changes"));
     }
 }
