@@ -30,6 +30,10 @@ pub struct RenderInput<'a> {
     pub strings: &'a Strings,
     pub branch: &'a str,
     pub branches: &'a [String],
+    /// The remote branches in `remote/branch` form.
+    pub remote_branches: &'a [String],
+    /// The upstream of the current branch, when one is configured.
+    pub upstream: Option<&'a str>,
     pub author: &'a str,
     pub entries: &'a [Entry],
     pub active_tab: &'a str,
@@ -487,6 +491,10 @@ pub struct Regions {
     pub branch: String,
     /// The list of local branches.
     pub branch_menu: String,
+    /// The options of the pull branch selector.
+    pub pull_menu: String,
+    /// The options of the push branch selector.
+    pub push_menu: String,
     /// The items of the context menu.
     pub ctx: String,
     pub tabs: String,
@@ -512,6 +520,8 @@ pub fn render_regions(input: &RenderInput<'_>) -> Regions {
     Regions {
         branch: esc(input.branch),
         branch_menu: render_branch_menu(input),
+        pull_menu: render_remote_menu(input, default_pull_branch(input)),
+        push_menu: render_remote_menu(input, default_push_branch(input)),
         ctx: render_menu(input),
         tabs: render_tabs(input),
         commit: format!(
@@ -548,6 +558,58 @@ fn render_branch_menu(input: &RenderInput<'_>) -> String {
             esc(branch),
             class = if branch == input.branch { "cur" } else { "" },
             value = esc(branch)
+        ));
+    }
+    out
+}
+
+/// The remote branch with the same name as the local branch. This is the
+/// default for push: the current `HEAD` goes to the matching remote branch.
+fn same_name_remote<'a>(input: &RenderInput<'a>) -> Option<&'a str> {
+    input.remote_branches.iter().find_map(|spec| {
+        let (_, name) = spec.split_once('/')?;
+        (name == input.branch).then_some(spec.as_str())
+    })
+}
+
+/// The default for pull: the configured upstream when it is one of the remote
+/// branches, otherwise the same-name branch, otherwise the first one.
+fn default_pull_branch<'a>(input: &RenderInput<'a>) -> Option<&'a str> {
+    let upstream = input.upstream.filter(|spec| {
+        input
+            .remote_branches
+            .iter()
+            .any(|branch| branch.as_str() == *spec)
+    });
+    upstream
+        .or_else(|| same_name_remote(input))
+        .or_else(|| input.remote_branches.first().map(String::as_str))
+}
+
+/// The default for push: the remote branch named after the local branch, or
+/// the first remote branch when there is no match.
+fn default_push_branch<'a>(input: &RenderInput<'a>) -> Option<&'a str> {
+    same_name_remote(input).or_else(|| input.remote_branches.first().map(String::as_str))
+}
+
+/// The options of a pull or push branch selector.
+fn render_remote_menu(input: &RenderInput<'_>, default: Option<&str>) -> String {
+    let mut out = String::new();
+    for branch in input.remote_branches {
+        let selected = if Some(branch.as_str()) == default {
+            " selected"
+        } else {
+            ""
+        };
+        let value = esc(branch);
+        out.push_str(&format!(
+            r#"<option value="{value}"{selected}>{value}</option>"#
+        ));
+    }
+    if out.is_empty() {
+        out.push_str(&format!(
+            r#"<option value="">{}</option>"#,
+            esc(input.strings.no_remote_branches)
         ));
     }
     out
@@ -608,6 +670,8 @@ mod tests {
             strings,
             branch: "master",
             branches,
+            remote_branches: &[],
+            upstream: None,
             author: "fanjx <f@example.com>",
             entries,
             active_tab: "summary",
@@ -674,6 +738,23 @@ mod tests {
         assert!(document.contains("id=\"branch-menu\""));
         assert!(document.contains("data-act=\"pull\""));
         assert!(document.contains("data-act=\"push\""));
+        assert!(
+            !document.contains("data-act=\"refresh\""),
+            "the toolbar keeps the only refresh button"
+        );
+        let branch = document
+            .find("id=\"branch-menu\"")
+            .expect("the branch selector is in the header");
+        let pull = document
+            .find("id=\"pull-branch\"")
+            .expect("the pull selector is in the header");
+        let push = document
+            .find("id=\"push-branch\"")
+            .expect("the push selector is in the header");
+        assert!(
+            branch < pull && pull < push,
+            "both selectors sit on the header line"
+        );
     }
 
     #[test]
@@ -699,6 +780,8 @@ mod tests {
         for id in [
             "branch-label",
             "branch-menu",
+            "pull-branch",
+            "push-branch",
             "ctx",
             "tabs",
             "commit-row",
@@ -713,6 +796,52 @@ mod tests {
                 "the document has no region {id}"
             );
         }
+    }
+
+    #[test]
+    fn remote_menus_use_upstream_for_pull_and_same_name_for_push() {
+        let s = strings("en");
+        let entries: Vec<Entry> = Vec::new();
+        let branches: Vec<String> = Vec::new();
+        let commands: Vec<String> = Vec::new();
+        let remotes = vec![
+            "origin/main".to_owned(),
+            "origin/master".to_owned(),
+            "upstream/master".to_owned(),
+        ];
+        let mut data = input(s, &entries, &branches, &commands);
+        data.remote_branches = &remotes;
+        data.upstream = Some("upstream/master");
+
+        let regions = render_regions(&data);
+        assert!(
+            regions
+                .pull_menu
+                .contains("<option value=\"upstream/master\" selected>upstream/master</option>")
+        );
+        assert!(
+            regions
+                .push_menu
+                .contains("<option value=\"origin/master\" selected>origin/master</option>"),
+            "push defaults to the remote branch named after the local branch"
+        );
+
+        data.upstream = None;
+        let regions = render_regions(&data);
+        assert!(
+            regions
+                .pull_menu
+                .contains("<option value=\"origin/master\" selected>origin/master</option>")
+        );
+        assert!(
+            regions
+                .push_menu
+                .contains("<option value=\"origin/master\" selected>origin/master</option>")
+        );
+
+        let empty = render_regions(&input(s, &entries, &branches, &commands));
+        assert!(empty.pull_menu.contains("No remote branches"));
+        assert!(empty.push_menu.contains("No remote branches"));
     }
 
     #[test]

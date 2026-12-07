@@ -674,6 +674,18 @@ pub struct Git<'a> {
     pub commands: Vec<String>,
 }
 
+/// Split `remote/branch` as git prints remote refs. A branch may itself
+/// contain slashes; only the first segment is the remote.
+fn split_remote_branch(spec: &str) -> Result<(&str, &str), Error> {
+    let (remote, branch) = spec
+        .split_once('/')
+        .ok_or_else(|| Error::Invalid("Choose a remote branch first.".into()))?;
+    if remote.is_empty() || branch.is_empty() {
+        return Err(Error::Invalid("Choose a remote branch first.".into()));
+    }
+    Ok((remote, branch))
+}
+
 impl<'a> Git<'a> {
     pub fn new(project: &'a Project, repo: &str) -> Self {
         Self {
@@ -700,12 +712,17 @@ impl<'a> Git<'a> {
         let owned: Vec<String> = full.iter().map(|arg| (*arg).to_owned()).collect();
         let output = self.project.run_process("git", &owned, stdin)?;
         if output.status != Some(0) {
-            let detail = output.stderr.trim();
-            return Err(Error::Failed(if detail.is_empty() {
-                format!("{} failed", describe_command(&full))
-            } else {
-                detail.to_owned()
-            }));
+            // A failed pull can print its conflict report on stdout. Keep
+            // both streams so the view can show what actually happened.
+            let stderr = output.stderr.trim();
+            let stdout = output.stdout.trim();
+            let detail = match (stderr.is_empty(), stdout.is_empty()) {
+                (false, false) => format!("{stderr}\n{stdout}"),
+                (false, true) => stderr.to_owned(),
+                (true, false) => stdout.to_owned(),
+                (true, true) => format!("{} failed", describe_command(&full)),
+            };
+            return Err(Error::Failed(detail));
         }
         Ok(output.stdout)
     }
@@ -733,6 +750,33 @@ impl<'a> Git<'a> {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect())
+    }
+
+    /// The remote branches in `remote/branch` form.
+    pub fn remote_branches(&mut self) -> Result<Vec<String>, Error> {
+        let out = self.run(&["for-each-ref", "--format=%(refname:short)", "refs/remotes/"])?;
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.ends_with("/HEAD"))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// The upstream of the current branch, when one is configured.
+    pub fn upstream(&mut self) -> Result<Option<String>, Error> {
+        match self.run(&[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ]) {
+            Ok(out) => {
+                let name = out.trim();
+                Ok((!name.is_empty()).then(|| name.to_owned()))
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     /// The `Name <email>` shown under the commit message.
@@ -841,12 +885,31 @@ impl<'a> Git<'a> {
         self.run(&["switch", name]).map(|_| ())
     }
 
-    pub fn pull(&mut self) -> Result<(), Error> {
-        self.run(&["pull"]).map(|_| ())
+    /// Merge the selected remote branch into the current branch. Pulling
+    /// always merges: a configured `pull.rebase` must not turn it into a
+    /// rebase.
+    pub fn pull(&mut self, remote_branch: Option<&str>) -> Result<(), Error> {
+        match remote_branch.map(str::trim).filter(|spec| !spec.is_empty()) {
+            Some(spec) => {
+                let (remote, branch) = split_remote_branch(spec)?;
+                self.run(&["pull", "--no-rebase", remote, branch])
+                    .map(|_| ())
+            }
+            None => self.run(&["pull", "--no-rebase"]).map(|_| ()),
+        }
     }
 
-    pub fn push(&mut self) -> Result<(), Error> {
-        self.run(&["push"]).map(|_| ())
+    /// Push the current branch to the selected remote branch. With no
+    /// selection, keep git's default push behaviour.
+    pub fn push(&mut self, remote_branch: Option<&str>) -> Result<(), Error> {
+        match remote_branch.map(str::trim).filter(|spec| !spec.is_empty()) {
+            Some(spec) => {
+                let (remote, branch) = split_remote_branch(spec)?;
+                let refspec = format!("HEAD:{branch}");
+                self.run(&["push", remote, &refspec]).map(|_| ())
+            }
+            None => self.run(&["push"]).map(|_| ()),
+        }
     }
 
     /// Apply a generated hunk patch to the index or the working tree.

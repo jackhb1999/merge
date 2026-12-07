@@ -41,6 +41,14 @@
     send(d);
   }
   function setHtml(id,html){ var el=document.getElementById(id); if(el && html!==null && html!==undefined){ el.innerHTML=html; } }
+  function setSelectHtml(id,html){
+    var el=document.getElementById(id);
+    if(!el || html===null || html===undefined || el._html===html){ return; }
+    var current=el.value;
+    el.innerHTML=html;
+    el._html=html;
+    if(current && Array.prototype.some.call(el.options,function(o){ return o.value===current; })){ el.value=current; }
+  }
   function hideMenu(){
     if(menu){ menu.hidden=true; }
     if(branchMenu){ branchMenu.hidden=true; }
@@ -136,6 +144,10 @@
         var v=b.getAttribute('data-'+k);
         if(v!==null){ d[k]=(k==='hunk'||k==='line')?Number(v):v; }
       });
+      if(d.id==='pull' || d.id==='push'){
+        var remote=document.getElementById(d.id+'-branch');
+        if(remote && remote.value){ d.value=remote.value; }
+      }
       if(d.id==='stage-lines'){
         var h=b.closest('.hunk'); d.lines=selectedLines(h);
         if(d.lines.length===0){ return; }
@@ -539,6 +551,8 @@
     setHtml('repo-menu',d.repo_menu);
     setHtml('branch-label',d.branch);
     setHtml('branch-menu',d.branch_menu);
+    setSelectHtml('pull-branch',d.pull_menu);
+    setSelectHtml('push-branch',d.push_menu);
     setHtml('ctx',d.ctx);
     setHtml('tabs',d.tabs);
     setHtml('commit-row',d.commit);

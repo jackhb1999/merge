@@ -17,8 +17,9 @@ button:disabled{opacity:.45;cursor:default}
 .branch-menu button:hover{background:var(--openidea-bg-hover,rgba(128,128,128,.15))}
 .branch-menu .cur{font-weight:700;color:var(--openidea-accent,#3574f0)}
 .spacer{flex:1}
-.bgroup{display:inline-flex;border:1px solid var(--openidea-border,#bbb);border-radius:4px;overflow:hidden}
-.bgroup button{border:none;border-radius:0}
+.bgroup{display:inline-flex;flex-direction:column;border:1px solid var(--openidea-border,#bbb);border-radius:4px;overflow:hidden}
+.bgroup button,.bgroup select{border:none;border-radius:0}
+.bgroup select{max-width:170px;padding:2px 6px;background:var(--openidea-bg-elevated,#fff);color:var(--openidea-fg,#333);border-bottom:1px solid var(--openidea-border,#bbb)}
 .tabs{display:flex;gap:2px;overflow-x:auto;border-bottom:1px solid var(--openidea-border,#ccc);padding:3px 6px 0}
 .tab{border:1px solid transparent;border-bottom:none;border-radius:4px 4px 0 0;padding:5px 10px;cursor:pointer;color:var(--openidea-fg-muted,#666);white-space:nowrap;display:flex;align-items:center;gap:5px}
 .tab:hover{background:var(--openidea-bg-hover,rgba(128,128,128,.1))}

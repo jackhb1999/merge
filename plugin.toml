@@ -1,10 +1,10 @@
 id = "jackhb1999.merge"
 name = "Merge"
-version = "0.2.4"
-description = "A precise Git commit side bar: inline diffs, line/hunk staging, branch switching, pull/push and an exact git command log."
+version = "0.2.5"
+description = "A precise Git commit side bar: inline diffs, line/hunk staging, branch switching, pull/push and an exact git command log.  精准的 Git 提交侧边栏：行内 diff、逐行／分块暂存、分支切换、拉取／推送，以及精确的 git 命令日志。"
 authors = ["jackhb1999"]
 license = "MIT"
-change-notes = "0.2.4 — The Refresh button and reopening the view now re-read git status, so a file staged and edited afterwards appears in the working area again."
+change-notes = "0.2.5 — The Refresh button and reopening the view now re-read git status, so a file staged and edited afterwards appears in the working area again. 修复面板刷新按钮和重新打开面板时复用旧状态的问题：现在会重新读取 git 状态，已暂存后再次编辑的文件会重新出现在工作区。"
 categories = ["vcs"]
 icon = "icon.svg"
 engines.openidea = "^1.20"

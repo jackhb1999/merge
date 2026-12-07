@@ -31,6 +31,7 @@ pub fn shell(strings: &Strings, project: &str) -> String {
     let body = BODY
         .replace("{{switch_repository}}", &esc(strings.switch_repository))
         .replace("{{branches}}", &esc(strings.branches))
+        .replace("{{remote_branch}}", &esc(strings.remote_branch))
         .replace("{{pull}}", &esc(strings.pull))
         .replace("{{push}}", &esc(strings.push))
         .replace("{{commit_message}}", &esc(strings.commit_message))

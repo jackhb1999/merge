@@ -58,6 +58,10 @@ struct State {
     branch: String,
     /// The local branches of the last read.
     branches: Vec<String>,
+    /// The remote branches of the last read, in `remote/branch` form.
+    remote_branches: Vec<String>,
+    /// The upstream of the current branch, when one is configured.
+    upstream: Option<String>,
     /// The author of the last read.
     author: String,
     /// The diffs that were read, so a click does not run `git diff` again.
@@ -87,6 +91,8 @@ impl Default for State {
             entries: Vec::new(),
             branch: String::new(),
             branches: Vec::new(),
+            remote_branches: Vec::new(),
+            upstream: None,
             author: String::new(),
             diffs: Vec::new(),
             diffs_dirty: true,
@@ -189,6 +195,8 @@ struct Snapshot {
     entries: Vec<Entry>,
     branch: String,
     branches: Vec<String>,
+    remote_branches: Vec<String>,
+    upstream: Option<String>,
     author: String,
     included: Vec<String>,
     active_file: Option<(Section, String)>,
@@ -378,10 +386,11 @@ fn run_git_action(
             // asynchronous: git still runs on this plugin's actor thread.
             let task = host::begin_task(title, true);
             task.report(0, None, Some(strings.task_starting));
+            let selected = action.value.as_deref();
             let outcome = if action.id == "pull" {
-                git.pull()
+                git.pull(selected)
             } else {
-                git.push()
+                git.push(selected)
             };
             if outcome.is_ok() && task.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -462,6 +471,8 @@ impl State {
         if self.meta_dirty {
             self.branch = git.branch().unwrap_or_else(|_| "(unknown)".into());
             self.branches = git.branches().unwrap_or_default();
+            self.remote_branches = git.remote_branches().unwrap_or_default();
+            self.upstream = git.upstream().unwrap_or_default();
             self.author = git.author().unwrap_or_default();
             self.meta_dirty = false;
         }
@@ -591,6 +602,8 @@ impl State {
             entries,
             branch: self.branch.clone(),
             branches: self.branches.clone(),
+            remote_branches: self.remote_branches.clone(),
+            upstream: self.upstream.clone(),
             author: self.author.clone(),
             included,
             active_file,
@@ -605,6 +618,8 @@ impl State {
             strings: i18n::strings(&host::locale()),
             branch: &snapshot.branch,
             branches: &snapshot.branches,
+            remote_branches: &snapshot.remote_branches,
+            upstream: snapshot.upstream.as_deref(),
             author: &snapshot.author,
             entries: &snapshot.entries,
             active_tab: &self.active_tab,
@@ -1135,6 +1150,8 @@ impl Merge {
             "tab": entry.state.active_tab.clone(),
             "branch": regions.branch,
             "branch_menu": regions.branch_menu,
+            "pull_menu": regions.pull_menu,
+            "push_menu": regions.push_menu,
             "ctx": regions.ctx,
             "tabs": regions.tabs,
             "commit": regions.commit,
@@ -1467,8 +1484,20 @@ mod tests {
             let args = git_args(&args);
             let output = match args.first().map(String::as_str) {
                 Some("status") => " M README.md\0M  lib.rs\0".to_owned(),
-                Some("rev-parse") => "master\n".to_owned(),
-                Some("for-each-ref") => "main\nmaster\n".to_owned(),
+                Some("rev-parse") => {
+                    if args.iter().any(|arg| arg.as_str() == "@{upstream}") {
+                        "origin/master\n".to_owned()
+                    } else {
+                        "master\n".to_owned()
+                    }
+                }
+                Some("for-each-ref") => {
+                    if args.iter().any(|arg| arg.as_str() == "refs/remotes/") {
+                        "origin/main\norigin/master\nupstream/feature\n".to_owned()
+                    } else {
+                        "main\nmaster\n".to_owned()
+                    }
+                }
                 Some("var") => "fanjx <f@example.com> 1700000000 +0000\n".to_owned(),
                 Some("diff") => diff.clone(),
                 _ => String::new(),
@@ -1495,8 +1524,20 @@ mod tests {
             let args = git_args(&args);
             let output = match args.first().map(String::as_str) {
                 Some("status") => status.lock().unwrap().clone(),
-                Some("rev-parse") => "master\n".to_owned(),
-                Some("for-each-ref") => "main\nmaster\n".to_owned(),
+                Some("rev-parse") => {
+                    if args.iter().any(|arg| arg.as_str() == "@{upstream}") {
+                        "origin/master\n".to_owned()
+                    } else {
+                        "master\n".to_owned()
+                    }
+                }
+                Some("for-each-ref") => {
+                    if args.iter().any(|arg| arg.as_str() == "refs/remotes/") {
+                        "origin/main\norigin/master\nupstream/feature\n".to_owned()
+                    } else {
+                        "main\nmaster\n".to_owned()
+                    }
+                }
                 Some("var") => "fanjx <f@example.com> 1700000000 +0000\n".to_owned(),
                 Some("diff") => PATCH.to_owned(),
                 _ => String::new(),
@@ -1525,8 +1566,20 @@ mod tests {
             let args = git_args(&args);
             let output = match args.first().map(String::as_str) {
                 Some("status") => status.clone(),
-                Some("rev-parse") => "master\n".to_owned(),
-                Some("for-each-ref") => "main\nmaster\n".to_owned(),
+                Some("rev-parse") => {
+                    if args.iter().any(|arg| arg.as_str() == "@{upstream}") {
+                        "origin/master\n".to_owned()
+                    } else {
+                        "master\n".to_owned()
+                    }
+                }
+                Some("for-each-ref") => {
+                    if args.iter().any(|arg| arg.as_str() == "refs/remotes/") {
+                        "origin/main\norigin/master\nupstream/feature\n".to_owned()
+                    } else {
+                        "main\nmaster\n".to_owned()
+                    }
+                }
                 Some("var") => "fanjx <f@example.com> 1700000000 +0000\n".to_owned(),
                 Some("diff") => diff.clone(),
                 _ => String::new(),
@@ -1678,6 +1731,26 @@ mod tests {
             messages(&host, "chunk").is_empty(),
             "no inline diff until expanded"
         );
+    }
+
+    #[test]
+    fn remote_branch_menus_are_sent_to_the_page() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        let state = last_message(&host, "state");
+        let pull = state["pull_menu"].as_str().expect("the pull menu");
+        let push = state["push_menu"].as_str().expect("the push menu");
+        for menu in [pull, push] {
+            assert!(menu.contains("origin/main"));
+            assert!(menu.contains("origin/master"));
+            assert!(menu.contains("upstream/feature"));
+        }
+        assert!(pull.contains("<option value=\"origin/master\" selected>"));
+        assert!(push.contains("<option value=\"origin/master\" selected>"));
     }
 
     #[test]
@@ -1844,6 +1917,36 @@ mod tests {
                 "missing {expected}"
             );
         }
+    }
+
+    #[test]
+    fn a_chosen_remote_branch_is_used_for_pull_and_push() {
+        let host = install_git_mock();
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"pull","value":"upstream/feature","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"push","value":"origin/main","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let runs = host.process_runs();
+        assert!(runs.iter().any(|run| {
+            let args: Vec<&str> = git_args(&run.args).iter().map(String::as_str).collect();
+            args == vec!["pull", "--no-rebase", "upstream", "feature"]
+        }));
+        assert!(runs.iter().any(|run| {
+            let args: Vec<&str> = git_args(&run.args).iter().map(String::as_str).collect();
+            args == vec!["push", "origin", "HEAD:main"]
+        }));
     }
 
     #[test]
@@ -2150,7 +2253,7 @@ mod tests {
         for expected in [
             "git -C /project add -- README.md",
             "git -C /project commit -m ship",
-            "git -C /project pull",
+            "git -C /project pull --no-rebase",
             "git -C /project push",
         ] {
             assert!(log.contains(expected), "missing command {expected}");
@@ -2617,6 +2720,77 @@ mod tests {
         assert!(html.contains("diff-limit"));
         assert!(html.contains(r#"data-act="open-in-editor""#));
         assert!(!html.contains(r#"data-act="stage-hunk""#));
+    }
+
+    #[test]
+    fn a_pull_conflict_is_shown_in_the_error_box() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "vcs.read",
+            "events",
+            "process:git",
+            "clipboard",
+        ]);
+        host.on_process("git", move |args, _| {
+            let args = git_args(&args);
+            let (status, stdout) = match args.first().map(String::as_str) {
+                Some("pull") => (
+                    Some(1),
+                    "CONFLICT (content): Merge conflict in README.md\n".to_owned(),
+                ),
+                Some("status") => (Some(0), " M README.md\0".to_owned()),
+                Some("rev-parse") => (
+                    Some(0),
+                    if args.iter().any(|arg| arg.as_str() == "@{upstream}") {
+                        "origin/master\n".to_owned()
+                    } else {
+                        "master\n".to_owned()
+                    },
+                ),
+                Some("for-each-ref") => (
+                    Some(0),
+                    if args.iter().any(|arg| arg.as_str() == "refs/remotes/") {
+                        "origin/master\n".to_owned()
+                    } else {
+                        "master\n".to_owned()
+                    },
+                ),
+                Some("var") => (
+                    Some(0),
+                    "fanjx <f@example.com> 1700000000 +0000\n".to_owned(),
+                ),
+                _ => (Some(0), String::new()),
+            };
+            Ok(ProcessOutput {
+                status,
+                stdout,
+                stderr: String::new(),
+            })
+        });
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"pull","value":"origin/main","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        let state = last_message(&host, "state");
+        assert!(
+            state["status"]
+                .as_str()
+                .unwrap()
+                .contains("CONFLICT (content)"),
+            "the conflict is sent to the error box"
+        );
+        assert!(
+            state_of(&plugin)
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("CONFLICT (content)")
+        );
     }
 
     #[test]
