@@ -499,6 +499,8 @@ pub struct Regions {
     pub pull_menu: String,
     /// The options of the push branch selector.
     pub push_menu: String,
+    /// Whether Push has no safe default and must wait for an explicit choice.
+    pub push_disabled: bool,
     /// The items of the context menu.
     pub ctx: String,
     pub tabs: String,
@@ -521,6 +523,16 @@ pub fn render_regions(input: &RenderInput<'_>) -> Regions {
     let s = input.strings;
     let staged = input.entries.iter().filter(|e| e.staged()).count();
     let noun = if staged == 1 { s.file } else { s.files };
+    let push_default = default_push_branch(input);
+    let push_choice = input
+        .push_selection
+        .filter(|value| {
+            input
+                .remote_branches
+                .iter()
+                .any(|branch| branch.as_str() == *value)
+        })
+        .or(push_default);
     Regions {
         branch: esc(input.branch),
         branch_menu: render_branch_menu(input),
@@ -529,11 +541,8 @@ pub fn render_regions(input: &RenderInput<'_>) -> Regions {
             default_pull_branch(input),
             input.pull_selection,
         ),
-        push_menu: render_remote_menu(
-            input,
-            default_push_branch(input),
-            input.push_selection,
-        ),
+        push_menu: render_remote_menu(input, push_default, input.push_selection),
+        push_disabled: push_choice.is_none(),
         ctx: render_menu(input),
         tabs: render_tabs(input),
         commit: format!(
@@ -598,10 +607,11 @@ fn default_pull_branch<'a>(input: &RenderInput<'a>) -> Option<&'a str> {
         .or_else(|| input.remote_branches.first().map(String::as_str))
 }
 
-/// The default for push: the remote branch named after the local branch, or
-/// the first remote branch when there is no match.
+/// The default for push: only the remote branch named after the local branch.
+/// There is deliberately no fallback: pushing a feature branch to an unrelated
+/// remote branch such as `main` must require an explicit choice.
 fn default_push_branch<'a>(input: &RenderInput<'a>) -> Option<&'a str> {
-    same_name_remote(input).or_else(|| input.remote_branches.first().map(String::as_str))
+    same_name_remote(input)
 }
 
 /// The options of a pull or push branch selector.
@@ -621,22 +631,29 @@ fn render_remote_menu(
         })
         .or(default);
     let mut out = String::new();
-    for branch in input.remote_branches {
-        let selected = if Some(branch.as_str()) == chosen {
-            " selected"
-        } else {
-            ""
-        };
-        let value = esc(branch);
+    if input.remote_branches.is_empty() {
         out.push_str(&format!(
-            r#"<option value="{value}"{selected}>{value}</option>"#
-        ));
-    }
-    if out.is_empty() {
-        out.push_str(&format!(
-            r#"<option value="">{}</option>"#,
+            r#"<option value="" selected disabled>{}</option>"#,
             esc(input.strings.no_remote_branches)
         ));
+    } else {
+        if chosen.is_none() {
+            out.push_str(&format!(
+                r#"<option value="" selected disabled>{}</option>"#,
+                esc(input.strings.choose_remote_branch)
+            ));
+        }
+        for branch in input.remote_branches {
+            let selected = if Some(branch.as_str()) == chosen {
+                " selected"
+            } else {
+                ""
+            };
+            let value = esc(branch);
+            out.push_str(&format!(
+                r#"<option value="{value}"{selected}>{value}</option>"#
+            ));
+        }
     }
     out
 }
@@ -853,6 +870,7 @@ mod tests {
                 .contains("<option value=\"origin/master\" selected>origin/master</option>"),
             "push defaults to the remote branch named after the local branch"
         );
+        assert!(!regions.push_disabled);
 
         data.upstream = None;
         let regions = render_regions(&data);
@@ -870,6 +888,7 @@ mod tests {
         let empty = render_regions(&input(s, &entries, &branches, &commands));
         assert!(empty.pull_menu.contains("No remote branches"));
         assert!(empty.push_menu.contains("No remote branches"));
+        assert!(empty.push_disabled);
     }
 
     #[test]
@@ -916,6 +935,37 @@ mod tests {
                 .contains("<option value=\"origin/master\" selected>origin/master</option>"),
             "a stale push choice falls back to the same-name branch"
         );
+        assert!(!regions.push_disabled);
+    }
+
+    #[test]
+    fn push_stays_disabled_without_a_matching_remote_branch() {
+        let s = strings("en");
+        let entries: Vec<Entry> = Vec::new();
+        let branches: Vec<String> = Vec::new();
+        let commands: Vec<String> = Vec::new();
+        let remotes = vec!["origin/main".to_owned()];
+        let mut data = input(s, &entries, &branches, &commands);
+        data.branch = "feature/new";
+        data.remote_branches = &remotes;
+        data.upstream = Some("origin/main");
+
+        let regions = render_regions(&data);
+        assert!(regions.push_menu.contains(
+            "<option value=\"\" selected disabled>Choose a remote branch first</option>"
+        ));
+        assert!(
+            !regions.push_menu.contains("value=\"origin/main\" selected"),
+            "an unrelated remote branch must not become the push default"
+        );
+        assert!(regions.push_disabled);
+
+        data.push_selection = Some("origin/main");
+        let regions = render_regions(&data);
+        assert!(regions
+            .push_menu
+            .contains("<option value=\"origin/main\" selected>origin/main</option>"));
+        assert!(!regions.push_disabled, "an explicit choice enables Push");
     }
 
     #[test]

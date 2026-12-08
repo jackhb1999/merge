@@ -1220,6 +1220,7 @@ impl Merge {
             "branch_menu": regions.branch_menu,
             "pull_menu": regions.pull_menu,
             "push_menu": regions.push_menu,
+            "push_disabled": regions.push_disabled,
             "ctx": regions.ctx,
             "tabs": regions.tabs,
             "commit": regions.commit,
@@ -1875,6 +1876,7 @@ mod tests {
         }
         assert!(pull.contains("<option value=\"origin/master\" selected>"));
         assert!(push.contains("<option value=\"origin/master\" selected>"));
+        assert_eq!(state["push_disabled"].as_bool(), Some(false));
     }
 
     #[test]
@@ -2029,7 +2031,7 @@ mod tests {
             r#"{"t":"act","id":"branches","msg":""}"#,
             r#"{"t":"act","id":"switch-branch","value":"main","msg":""}"#,
             r#"{"t":"act","id":"pull","msg":""}"#,
-            r#"{"t":"act","id":"push","msg":""}"#,
+            r#"{"t":"act","id":"push","value":"origin/main","msg":""}"#,
         ] {
             plugin.handle(VIEW, action(raw), &ctx).unwrap();
         }
@@ -2041,6 +2043,82 @@ mod tests {
                 "missing {expected}"
             );
         }
+    }
+
+    #[test]
+    fn push_without_a_matching_remote_branch_requires_an_explicit_choice() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "vcs.read",
+            "events",
+            "process:git",
+            "storage",
+            "clipboard",
+        ]);
+        host.on_process("git", move |args, _| {
+            let args = git_args(&args);
+            let output = match args.first().map(String::as_str) {
+                Some("status") => String::new(),
+                Some("rev-parse") => {
+                    if args.iter().any(|arg| arg.as_str() == "@{upstream}") {
+                        "origin/main\n".to_owned()
+                    } else {
+                        "feature/new\n".to_owned()
+                    }
+                }
+                Some("for-each-ref") => {
+                    if args.iter().any(|arg| arg.as_str() == "refs/remotes/") {
+                        "origin/main\n".to_owned()
+                    } else {
+                        "main\n".to_owned()
+                    }
+                }
+                Some("var") => "fanjx <f@example.com> 1700000000 +0000\n".to_owned(),
+                _ => String::new(),
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: output,
+                stderr: String::new(),
+            })
+        });
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
+            .unwrap();
+        let state = last_message(&host, "state");
+        assert_eq!(state["push_disabled"].as_bool(), Some(true));
+        let menu = state["push_menu"].as_str().unwrap();
+        assert!(menu.contains(
+            "<option value=\"\" selected disabled>Choose a remote branch first</option>"
+        ));
+        assert!(
+            !menu.contains("value=\"origin/main\" selected"),
+            "an unrelated remote branch must not be the default push target"
+        );
+
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"push","msg":""}"#),
+                &ctx,
+            )
+            .unwrap();
+        assert!(
+            state_of(&plugin)
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Choose a remote branch first"),
+            "an explicit destination is required"
+        );
+        assert!(
+            !host.process_runs()
+                .iter()
+                .any(|run| git_args(&run.args).first().map(String::as_str) == Some("push")),
+            "no push command ran"
+        );
     }
 
     #[test]
@@ -2366,7 +2444,7 @@ mod tests {
             r#"{"t":"act","id":"stage","path":"README.md","msg":""}"#,
             r#"{"t":"act","id":"commit","msg":"ship"}"#,
             r#"{"t":"act","id":"pull","msg":""}"#,
-            r#"{"t":"act","id":"push","msg":""}"#,
+            r#"{"t":"act","id":"push","value":"origin/main","msg":""}"#,
         ] {
             plugin.handle(VIEW, action(raw), &ctx).unwrap();
         }
@@ -2378,7 +2456,7 @@ mod tests {
             "git -C /project add -- README.md",
             "git -C /project commit -m ship",
             "git -C /project pull --no-rebase",
-            "git -C /project push",
+            "git -C /project push origin HEAD:main",
         ] {
             assert!(log.contains(expected), "missing command {expected}");
         }

@@ -899,8 +899,9 @@ impl<'a> Git<'a> {
         }
     }
 
-    /// Push the current branch to the selected remote branch. With no
-    /// selection, keep git's default push behaviour.
+    /// Push the current branch to the explicitly selected remote branch.
+    /// Without a selection there is no safe destination: a new feature branch
+    /// must not be pushed to an unrelated branch through git's defaults.
     pub fn push(&mut self, remote_branch: Option<&str>) -> Result<(), Error> {
         match remote_branch.map(str::trim).filter(|spec| !spec.is_empty()) {
             Some(spec) => {
@@ -908,7 +909,7 @@ impl<'a> Git<'a> {
                 let refspec = format!("HEAD:{branch}");
                 self.run(&["push", remote, &refspec]).map(|_| ())
             }
-            None => self.run(&["push"]).map(|_| ()),
+            None => Err(Error::Invalid("Choose a remote branch first.".into())),
         }
     }
 

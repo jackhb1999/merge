@@ -209,7 +209,13 @@
     var el=document.getElementById(id);
     // Save the choice as soon as it changes, so the next session restores it
     // even if the user does not press Pull or Push afterwards.
-    if(el){ el.addEventListener('change',function(){ send({t:'act',id:id,value:el.value,msg:msg?msg.value:''}); }); }
+    if(el){ el.addEventListener('change',function(){
+      send({t:'act',id:id,value:el.value,msg:msg?msg.value:''});
+      if(id==='push-branch'){
+        var button=document.getElementById('push-button');
+        if(button){ button.disabled=!el.value; }
+      }
+    }); }
   });
   // The content region is patched, never rebuilt: the page keeps the scroll
   // position, the selection and the focus, so the view does not flash.
@@ -575,6 +581,8 @@
     setHtml('branch-menu',d.branch_menu);
     setSelectHtml('pull-branch',d.pull_menu);
     setSelectHtml('push-branch',d.push_menu);
+    var pushButton=document.getElementById('push-button');
+    if(pushButton){ pushButton.disabled=d.push_disabled===true; }
     setHtml('ctx',d.ctx);
     setHtml('tabs',d.tabs);
     setHtml('commit-row',d.commit);
