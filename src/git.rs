@@ -46,14 +46,22 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// The file has changes in the index.
+    /// The file has changes in the index. Unmerged files are not staged yet:
+    /// showing them in the staged group would make an incomplete merge look
+    /// ready to commit.
     pub fn staged(&self) -> bool {
-        self.index != ' ' && self.index != '?'
+        !self.conflicted() && self.index != ' ' && self.index != '?'
     }
 
     /// The file has unstaged changes, or is untracked.
     pub fn working(&self) -> bool {
         self.worktree != ' ' || self.index == '?'
+    }
+
+    /// The file is unmerged after a pull/merge. Porcelain uses `A`, `D` and
+    /// `U` in both slots for these records (`UU`, `AA`, `DU`, ...).
+    pub fn conflicted(&self) -> bool {
+        matches!(self.index, 'A' | 'D' | 'U') && matches!(self.worktree, 'A' | 'D' | 'U')
     }
 
     pub fn untracked(&self) -> bool {
@@ -69,6 +77,18 @@ impl Entry {
     pub fn deleted(&self) -> bool {
         self.index == 'D' || self.worktree == 'D'
     }
+}
+
+/// Check `git ls-files --unmerged -z` output for one side of a path. Stage 2
+/// is ours and stage 3 is theirs; either can be absent in a delete/modify
+/// conflict.
+fn has_unmerged_stage(output: &str, path: &str, stage: u8) -> bool {
+    let suffix = format!(" {stage}\t");
+    output.split('\0').any(|record| {
+        record
+            .split_once('\t')
+            .is_some_and(|(meta, file)| file == path && meta.ends_with(&suffix))
+    })
 }
 
 /// Parse NUL-separated porcelain v1 records. Renames and copies carry a
@@ -828,6 +848,21 @@ impl<'a> Git<'a> {
         self.run(&args).map(|_| ())
     }
 
+    /// Resolve one unmerged file by taking one side and staging the result.
+    pub fn resolve_conflict(&mut self, path: &str, theirs: bool) -> Result<(), Error> {
+        let stage = if theirs { 3 } else { 2 };
+        let side = if theirs { "--theirs" } else { "--ours" };
+        let unmerged = self.run(&["ls-files", "--unmerged", "-z", "--", path])?;
+        if has_unmerged_stage(&unmerged, path, stage) {
+            self.run(&["checkout", side, "--", path])?;
+            self.stage(&[path.to_owned()])
+        } else {
+            // The chosen side deleted the file, so there is no stage to
+            // check out; removing it resolves and stages the deletion.
+            self.run(&["rm", "-f", "--", path]).map(|_| ())
+        }
+    }
+
     pub fn unstage(&mut self, paths: &[String]) -> Result<(), Error> {
         if paths.is_empty() {
             return Ok(());
@@ -961,6 +996,28 @@ mod tests {
         assert!(entries[2].untracked());
         assert_eq!(entries[3].path, "new.rs");
         assert_eq!(entries[3].old_path.as_deref(), Some("old.rs"));
+    }
+
+    #[test]
+    fn unmerged_entries_are_conflicts_not_staged_changes() {
+        let entries = parse_status_porcelain_z(concat!(
+            "UU a.rs\0AA b.rs\0DU c.rs\0AU e.rs\0UA f.rs\0UD g.rs\0DD h.rs\0M  d.rs\0"
+        ));
+        for entry in &entries[..7] {
+            assert!(entry.conflicted());
+            assert!(entry.working(), "a conflict stays visible in the worktree");
+            assert!(!entry.staged(), "a conflict is not ready to commit");
+        }
+        assert!(!entries[7].conflicted());
+        assert!(entries[7].staged());
+    }
+
+    #[test]
+    fn reads_the_requested_side_of_an_unmerged_file() {
+        let unmerged = "100644 1111111 1\ta.rs\0100644 2222222 3\ta.rs\0";
+        assert!(has_unmerged_stage(unmerged, "a.rs", 3));
+        assert!(!has_unmerged_stage(unmerged, "a.rs", 2));
+        assert!(!has_unmerged_stage(unmerged, "b.rs", 3));
     }
 
     #[test]

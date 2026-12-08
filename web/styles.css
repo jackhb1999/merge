@@ -28,6 +28,7 @@ button:disabled{opacity:.45;cursor:default}
 .badge-s{background:var(--openidea-link,#3574f0)}
 .badge-a{background:var(--openidea-success,#2e7d32)}
 .badge-d{background:var(--openidea-danger,#c62828)}
+.badge-c{background:var(--openidea-danger,#c62828);box-shadow:0 0 0 1px var(--openidea-border,#c62828)}
 .composer{padding:9px 10px;border-bottom:1px solid var(--openidea-border,#ccc)}
 .composer-head{display:flex;align-items:baseline;gap:10px;color:var(--openidea-fg-muted,#777);font-size:11px}
 textarea{width:100%;min-height:42px;resize:vertical;font:inherit;padding:6px 8px;margin-top:4px;color:var(--openidea-fg,#333);background:var(--openidea-bg-input,rgba(255,255,255,.7));border:1px solid var(--openidea-border,#bbb);border-radius:4px}
@@ -48,6 +49,8 @@ textarea:focus{outline:1px solid var(--openidea-focus-ring,#4a90e2)}
 .row{display:flex;align-items:center;gap:8px;padding:5px 10px 5px 22px;cursor:pointer}
 .row:hover{background:var(--openidea-bg-hover,rgba(128,128,128,.1))}
 .row.expanded{background:var(--openidea-bg-selected,rgba(128,128,128,.22))}
+.row.conflict{background:color-mix(in srgb,var(--openidea-danger,#c62828) 12%,transparent);border-left:3px solid var(--openidea-danger,#c62828);padding-left:19px}
+.row.conflict button.accept{color:var(--openidea-success,#2e7d32);border-color:var(--openidea-success,#2e7d32)}
 .path{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .old{color:var(--openidea-fg-muted,#777);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:35%}
 .row button{font-size:11px;padding:2px 8px}

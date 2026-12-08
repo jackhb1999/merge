@@ -460,6 +460,15 @@ fn run_git_action(
         }
         "stage" => git.stage(&[required_path(action)?.to_owned()])?,
         "unstage" => git.unstage(&[required_path(action)?.to_owned()])?,
+        "resolve-ours" | "resolve-theirs" => {
+            let path = required_path(action)?;
+            let conflicted = find_entry(&git.status()?, Section::Working, path)
+                .is_some_and(Entry::conflicted);
+            if !conflicted {
+                return Err(Error::Invalid("The file has no conflict.".into()));
+            }
+            git.resolve_conflict(path, action.id == "resolve-theirs")?;
+        }
         "discard" => {
             let entries = git.status()?;
             let entry = find_entry(&entries, Section::Working, required_path(action)?)

@@ -250,10 +250,13 @@ pub fn pack_chunks(fragments: Vec<String>, limit: usize) -> Vec<String> {
 
 /// The badge letter and modifier class.
 ///
-/// A whole file that was added shows a green A, a deleted one a red D. A
-/// staged change shows a blue S and an unstaged one a yellow M.
+/// An unmerged file shows a red !. A whole file that was added shows a green
+/// A, a deleted one a red D. A staged change shows a blue S and an unstaged
+/// one a yellow M.
 fn badge_for(entry: &Entry, section: Section) -> (&'static str, &'static str) {
-    if entry.deleted() {
+    if entry.conflicted() {
+        ("!", " badge-c")
+    } else if entry.deleted() {
         ("D", " badge-d")
     } else if entry.added() {
         ("A", " badge-a")
@@ -329,10 +332,13 @@ fn render_file_row(
     let s = input.strings;
     let key = section.key();
     let path = esc(&entry.path);
+    let conflict = entry.conflicted();
     let (mark, badge) = badge_for(entry, section);
+    let badge_title = if conflict { esc(s.conflict) } else { "" };
     let mut out = format!(
-        r#"<div class="row{active}">"#,
-        active = if expanded { " expanded" } else { "" }
+        r#"<div class="row{active}{conflict}">"#,
+        active = if expanded { " expanded" } else { "" },
+        conflict = if conflict { " conflict" } else { "" }
     );
     if show_triangle {
         out.push_str(&format!(
@@ -341,27 +347,41 @@ fn render_file_row(
         ));
     }
     out.push_str(&format!(
-        r#"<span class="badge{badge}">{mark}</span><span class="path" data-select="1" data-sec="{key}" data-path="{path}" title="{path}">{path}</span>"#
+        r#"<span class="badge{badge}" title="{badge_title}">{mark}</span><span class="path" data-select="1" data-sec="{key}" data-path="{path}" title="{path}">{path}</span>"#,
+        badge_title = badge_title
     ));
     if let Some(old) = &entry.old_path {
         out.push_str(&format!(r#"<span class="old">{} →</span>"#, esc(old)));
     }
-    match section {
-        Section::Working => {
-            out.push_str(&format!(
-                r#"<button data-act="discard" data-path="{path}">{}</button>"#,
-                esc(s.discard)
-            ));
-            out.push_str(&format!(
-                r#"<button data-act="stage" data-path="{path}">{}</button>"#,
-                esc(s.stage)
-            ));
-        }
-        Section::Staged => {
-            out.push_str(&format!(
-                r#"<button data-act="unstage" data-path="{path}">{}</button>"#,
-                esc(s.unstage)
-            ));
+    if conflict && section == Section::Working {
+        out.push_str(&format!(
+            r#"<button data-act="resolve-ours" data-path="{path}" title="{title}">{}</button>"#,
+            esc(s.use_local),
+            title = esc(s.use_local)
+        ));
+        out.push_str(&format!(
+            r#"<button class="accept" data-act="resolve-theirs" data-path="{path}" title="{title}">{}</button>"#,
+            esc(s.accept_remote),
+            title = esc(s.accept_remote)
+        ));
+    } else {
+        match section {
+            Section::Working => {
+                out.push_str(&format!(
+                    r#"<button data-act="discard" data-path="{path}">{}</button>"#,
+                    esc(s.discard)
+                ));
+                out.push_str(&format!(
+                    r#"<button data-act="stage" data-path="{path}">{}</button>"#,
+                    esc(s.stage)
+                ));
+            }
+            Section::Staged => {
+                out.push_str(&format!(
+                    r#"<button data-act="unstage" data-path="{path}">{}</button>"#,
+                    esc(s.unstage)
+                ));
+            }
         }
     }
     out.push_str("</div>");
@@ -1046,6 +1066,35 @@ mod tests {
             row(Section::Staged, "staged.rs").contains("badge-s\">S<"),
             "a staged change is a blue S"
         );
+    }
+
+    #[test]
+    fn conflicts_stay_in_working_directory_with_resolution_actions() {
+        let entries = vec![Entry {
+            path: "a.rs".into(),
+            old_path: None,
+            index: 'U',
+            worktree: 'U',
+        }];
+        let regions = render_regions(&input(strings("en"), &entries, &[], &[]));
+        let working = rows(&regions, Section::Working);
+        let staged = rows(&regions, Section::Staged);
+        assert!(working.contains(r#"class="row conflict""#));
+        assert!(working.contains("badge-c\" title=\"Conflict\">!"));
+        assert!(working.contains(r#"data-act="resolve-ours" data-path="a.rs""#));
+        assert!(working.contains(r#"data-act="resolve-theirs" data-path="a.rs""#));
+        assert!(working.contains(">Use local<"));
+        assert!(working.contains(">Accept remote<"));
+        assert!(!working.contains(r#"data-act="discard" data-path="a.rs""#));
+        assert!(!working.contains(r#"data-act="stage" data-path="a.rs""#));
+        assert!(staged.is_empty(), "unmerged files are not staged changes");
+
+        let zh = rows(
+            &render_regions(&input(strings("zh-CN"), &entries, &[], &[])),
+            Section::Working,
+        );
+        assert!(zh.contains(">使用本地<"));
+        assert!(zh.contains(">接收远端<"));
     }
 
     #[test]
