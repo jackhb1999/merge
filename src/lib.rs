@@ -462,8 +462,8 @@ fn run_git_action(
         "unstage" => git.unstage(&[required_path(action)?.to_owned()])?,
         "resolve-ours" | "resolve-theirs" => {
             let path = required_path(action)?;
-            let conflicted = find_entry(&git.status()?, Section::Working, path)
-                .is_some_and(Entry::conflicted);
+            let conflicted =
+                find_entry(&git.status()?, Section::Working, path).is_some_and(Entry::conflicted);
             if !conflicted {
                 return Err(Error::Invalid("The file has no conflict.".into()));
             }
@@ -1857,14 +1857,18 @@ mod tests {
             .handle(VIEW, action(r#"{"t":"ready"}"#), &ctx)
             .unwrap();
         let state = last_message(&host, "state");
-        assert!(state["pull_menu"]
-            .as_str()
-            .unwrap()
-            .contains("<option value=\"upstream/feature\" selected>"));
-        assert!(state["push_menu"]
-            .as_str()
-            .unwrap()
-            .contains("<option value=\"origin/main\" selected>"));
+        assert!(
+            state["pull_menu"]
+                .as_str()
+                .unwrap()
+                .contains("<option value=\"upstream/feature\" selected>")
+        );
+        assert!(
+            state["push_menu"]
+                .as_str()
+                .unwrap()
+                .contains("<option value=\"origin/main\" selected>")
+        );
     }
 
     #[test]
@@ -2108,11 +2112,7 @@ mod tests {
         );
 
         plugin
-            .handle(
-                VIEW,
-                action(r#"{"t":"act","id":"push","msg":""}"#),
-                &ctx,
-            )
+            .handle(VIEW, action(r#"{"t":"act","id":"push","msg":""}"#), &ctx)
             .unwrap();
         assert!(
             state_of(&plugin)
@@ -2123,7 +2123,8 @@ mod tests {
             "an explicit destination is required"
         );
         assert!(
-            !host.process_runs()
+            !host
+                .process_runs()
                 .iter()
                 .any(|run| git_args(&run.args).first().map(String::as_str) == Some("push")),
             "no push command ran"

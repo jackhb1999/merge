@@ -83,7 +83,7 @@ impl Entry {
 /// is ours and stage 3 is theirs; either can be absent in a delete/modify
 /// conflict.
 fn has_unmerged_stage(output: &str, path: &str, stage: u8) -> bool {
-    let suffix = format!(" {stage}\t");
+    let suffix = format!(" {stage}");
     output.split('\0').any(|record| {
         record
             .split_once('\t')
@@ -1014,7 +1014,7 @@ mod tests {
 
     #[test]
     fn reads_the_requested_side_of_an_unmerged_file() {
-        let unmerged = "100644 1111111 1\ta.rs\0100644 2222222 3\ta.rs\0";
+        let unmerged = "100644 1111111 1\ta.rs\u{0}100644 2222222 3\ta.rs\u{0}";
         assert!(has_unmerged_stage(unmerged, "a.rs", 3));
         assert!(!has_unmerged_stage(unmerged, "a.rs", 2));
         assert!(!has_unmerged_stage(unmerged, "b.rs", 3));

@@ -334,7 +334,11 @@ fn render_file_row(
     let path = esc(&entry.path);
     let conflict = entry.conflicted();
     let (mark, badge) = badge_for(entry, section);
-    let badge_title = if conflict { esc(s.conflict) } else { "" };
+    let badge_title = if conflict {
+        format!(r#" title="{}""#, esc(s.conflict))
+    } else {
+        String::new()
+    };
     let mut out = format!(
         r#"<div class="row{active}{conflict}">"#,
         active = if expanded { " expanded" } else { "" },
@@ -347,7 +351,7 @@ fn render_file_row(
         ));
     }
     out.push_str(&format!(
-        r#"<span class="badge{badge}" title="{badge_title}">{mark}</span><span class="path" data-select="1" data-sec="{key}" data-path="{path}" title="{path}">{path}</span>"#,
+        r#"<span class="badge{badge}"{badge_title}>{mark}</span><span class="path" data-select="1" data-sec="{key}" data-path="{path}" title="{path}">{path}</span>"#,
         badge_title = badge_title
     ));
     if let Some(old) = &entry.old_path {
@@ -556,11 +560,7 @@ pub fn render_regions(input: &RenderInput<'_>) -> Regions {
     Regions {
         branch: esc(input.branch),
         branch_menu: render_branch_menu(input),
-        pull_menu: render_remote_menu(
-            input,
-            default_pull_branch(input),
-            input.pull_selection,
-        ),
+        pull_menu: render_remote_menu(input, default_pull_branch(input), input.pull_selection),
         push_menu: render_remote_menu(input, push_default, input.push_selection),
         push_disabled: push_choice.is_none(),
         ctx: render_menu(input),
@@ -982,9 +982,11 @@ mod tests {
 
         data.push_selection = Some("origin/main");
         let regions = render_regions(&data);
-        assert!(regions
-            .push_menu
-            .contains("<option value=\"origin/main\" selected>origin/main</option>"));
+        assert!(
+            regions
+                .push_menu
+                .contains("<option value=\"origin/main\" selected>origin/main</option>")
+        );
         assert!(!regions.push_disabled, "an explicit choice enables Push");
     }
 
