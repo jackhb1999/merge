@@ -4,7 +4,7 @@ version = "0.2.5"
 description = "A precise Git commit side bar: inline diffs, line/hunk staging, branch switching, pull/push and an exact git command log.  精准的 Git 提交侧边栏：行内 diff、逐行／分块暂存、分支切换、拉取／推送，以及精确的 git 命令日志。"
 authors = ["jackhb1999"]
 license = "MIT"
-change-notes = "0.2.5 — Adds pull/push remote-branch selectors, refreshes the file lists even when git times out, remembers each choice per repository and branch, and shows merge conflicts in the working directory with Accept remote / Use local actions. Push no longer defaults to an unrelated remote branch such as main; an explicit target is required. 新增拉取/推送远程分支下拉框、超时后刷新工作区与暂存区、按仓库和分支保存选择，并在工作区突出显示合并冲突，支持接收远端／使用本地解决；无同名远程分支时不再默认推送到 main，必须显式选择目标。"
+change-notes = "0.2.5 — Adds pull/push remote-branch selectors, refreshes the file lists even when git times out, remembers each choice per repository and branch, shows merge conflicts in the working directory with Accept remote / Use local actions, and writes AI-generated commit messages from the staged diff with Claude Code or Codex. Push no longer defaults to an unrelated remote branch such as main; an explicit target is required. 新增拉取/推送远程分支下拉框、超时后刷新工作区与暂存区、按仓库和分支保存选择、在工作区突出显示合并冲突并支持接收远端／使用本地解决，以及用 Claude Code 或 Codex 根据暂存 diff 生成提交信息；无同名远程分支时不再默认推送到 main，必须显式选择目标。"
 categories = ["vcs"]
 icon = "icon.svg"
 engines.openidea = "^1.20"
@@ -13,7 +13,7 @@ activation = ["on-view:merge", "on-event:vcs-changed", "on-event:file-saved", "o
 
 [capabilities]
 required = ["project.read", "vcs.read", "events", "process:git", "storage"]
-optional = ["clipboard"]
+optional = ["clipboard", "process:claude", "process:codex"]
 
 [[contributes.views]]
 id = "merge"
@@ -30,3 +30,11 @@ category = "Merge"
 id = "open"
 title = "Merge: Open"
 category = "Merge"
+
+[contributes.settings]
+title = "Merge"
+
+[[contributes.settings.pages]]
+id = "ai"
+title = "AI Commit Message"
+schema = "settings/ai.json"

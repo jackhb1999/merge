@@ -12,6 +12,7 @@
 //! the key. Without it the sidebar would show the files of the project or the
 //! repository that was looked at last.
 
+mod ai;
 mod git;
 mod highlight;
 mod i18n;
@@ -21,7 +22,8 @@ mod ui;
 use std::collections::HashMap;
 
 use git::{
-    Entry, Git, Patch, PatchAction, Section, build_partial_patch, parse_patch, patch_file_path,
+    Entry, Git, Patch, PatchAction, PatchFile, Section, build_partial_patch, parse_patch,
+    patch_file_path,
 };
 use openidea_plugin::host;
 use openidea_plugin::views::{Body, Button, View, ViewEvent, Viewport, Views};
@@ -117,6 +119,92 @@ impl Default for State {
             files_dirty: true,
             meta_dirty: true,
         }
+    }
+}
+
+fn patch_text(file: &PatchFile) -> String {
+    let mut out = String::new();
+    for line in &file.meta {
+        out.push_str(line);
+        out.push('\n');
+    }
+    for hunk in &file.hunks {
+        out.push_str(&hunk.header);
+        out.push('\n');
+        for line in &hunk.lines {
+            out.push(line.mark);
+            out.push_str(&line.content);
+            out.push('\n');
+            if line.no_newline {
+                out.push_str("\\ No newline at end of file\n");
+            }
+        }
+    }
+    out
+}
+
+impl State {
+    /// Generate the commit message from this repository's staged diff.
+    ///
+    /// This only fills the side bar's composer: the IDE's pending commit draft
+    /// is not changed, so no `vcs.write` permission is needed.
+    fn generate_commit_message(
+        &mut self,
+        action: &Action,
+        ctx: &Invocation,
+        repo: &str,
+    ) -> Result<bool, Error> {
+        let strings = i18n::strings(&host::locale());
+        let Some(project) = ctx.project() else {
+            return Err(Error::Failed(strings.no_project.into()));
+        };
+        let mut git = Git::new(&project, repo);
+        let entries: Vec<Entry> = git.status()?.into_iter().filter(Entry::staged).collect();
+        if entries.is_empty() {
+            return Err(Error::Failed(strings.ai_no_staged.into()));
+        }
+        let patch = parse_patch(&git.diff_all(Section::Staged, self.hide_whitespace)?);
+        let diffs: HashMap<String, String> = patch
+            .files
+            .iter()
+            .filter_map(|file| patch_file_path(file).map(|path| (path, patch_text(file))))
+            .collect();
+        let changes: Vec<ai::Change> = entries
+            .into_iter()
+            .map(|entry| ai::Change {
+                index: entry.index,
+                path: entry.path.clone(),
+                old_path: entry.old_path.clone(),
+                diff: diffs.get(&entry.path).cloned(),
+            })
+            .collect();
+
+        let backend = ai::Backend::from_setting();
+        let options = ai::Options::from_settings();
+        let prompt = ai::build(&action.message, &changes, &options);
+        let task = host::begin_task(
+            &format!("{} ({})", strings.ai_commit, backend.label()),
+            true,
+        );
+        task.report(0, None, Some(strings.ai_generating));
+        let answer = ai::ask(backend, ai::SYSTEM, &prompt, Some(&project));
+        if task.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let answer =
+            answer.map_err(|error| Error::Failed(format!("{} {}", strings.ai_failed, error)))?;
+        task.report(1, Some(1), Some(strings.task_done));
+
+        let message = ai::clean(&answer);
+        if message.is_empty() {
+            return Err(Error::Failed(format!(
+                "{} The model returned an empty message.",
+                strings.ai_failed
+            )));
+        }
+        self.message = message;
+        self.error = None;
+        Ok(true)
     }
 }
 
@@ -820,6 +908,7 @@ impl State {
                 }
                 return Ok(false);
             }
+            "ai-commit" => return self.generate_commit_message(action, ctx, repo),
             "copy" => {
                 host::copy_to_clipboard(action.text.as_deref().unwrap_or(""))?;
                 return Ok(false);
@@ -1558,6 +1647,8 @@ mod tests {
             "process:git",
             "storage",
             "clipboard",
+            "process:claude",
+            "process:codex",
         ]);
         host.on_process("git", move |args, _| {
             let args = git_args(&args);
@@ -1599,6 +1690,8 @@ mod tests {
             "process:git",
             "storage",
             "clipboard",
+            "process:claude",
+            "process:codex",
         ]);
         host.on_process("git", move |args, _| {
             let args = git_args(&args);
@@ -1642,6 +1735,8 @@ mod tests {
             "process:git",
             "storage",
             "clipboard",
+            "process:claude",
+            "process:codex",
         ]);
         host.on_process("git", move |args, _| {
             let args = git_args(&args);
@@ -1993,6 +2088,57 @@ mod tests {
     }
 
     #[test]
+    fn ai_commit_fills_the_composer_from_the_staged_diff() {
+        let host = install_git_mock();
+        host.set_setting("backend", "\"claude\"");
+        host.set_setting("claudeModel", "\"haiku\"");
+        host.on_process("git", move |args, _| {
+            let args = git_args(&args);
+            let output = match args.first().map(String::as_str) {
+                Some("status") => "M  README.md\0".to_owned(),
+                Some("rev-parse") => "master\n".to_owned(),
+                Some("for-each-ref") => String::new(),
+                Some("var") => "Test <test@example.com>\n".to_owned(),
+                Some("diff") => PATCH.to_owned(),
+                _ => String::new(),
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: output,
+                stderr: String::new(),
+            })
+        });
+        host.on_process("claude", |args, stdin| {
+            assert_eq!(args.first().map(String::as_str), Some("-p"));
+            assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+            assert!(args.iter().any(|arg| arg == "--model=haiku"));
+            assert!(stdin.unwrap_or_default().contains("+new"));
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "```\nfix: update readme\n```\n".to_owned(),
+                stderr: String::new(),
+            })
+        });
+
+        let ctx = host.invocation();
+        let mut plugin = Merge::default();
+        plugin
+            .handle(
+                VIEW,
+                action(r#"{"t":"act","id":"ai-commit","msg":"readme hint"}"#),
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(state_of(&plugin).message, "fix: update readme");
+        assert!(
+            host.process_runs()
+                .iter()
+                .any(|run| run.program == "claude")
+        );
+    }
+
+    #[test]
     fn git_actions_resend_the_file_lists() {
         let host = install_git_mock();
         let ctx = host.invocation();
@@ -2067,6 +2213,8 @@ mod tests {
             "process:git",
             "storage",
             "clipboard",
+            "process:claude",
+            "process:codex",
         ]);
         host.on_process("git", move |args, _| {
             let args = git_args(&args);
@@ -2500,6 +2648,8 @@ mod tests {
             "process:git",
             "storage",
             "clipboard",
+            "process:claude",
+            "process:codex",
         ]);
         host.on_process("git", move |args, _| {
             let args = git_args(&args);
@@ -3016,6 +3166,8 @@ mod tests {
             "process:git",
             "storage",
             "clipboard",
+            "process:claude",
+            "process:codex",
         ]);
         host.on_process("git", move |args, _| {
             let args = git_args(&args);

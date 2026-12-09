@@ -12,6 +12,10 @@ pub struct Strings {
     pub staged_files: &'static str,
     pub commit_message: &'static str,
     pub commit: &'static str,
+    pub ai_commit: &'static str,
+    pub ai_generating: &'static str,
+    pub ai_no_staged: &'static str,
+    pub ai_failed: &'static str,
     pub discard_all: &'static str,
     pub stage_all: &'static str,
     pub unstage_all: &'static str,
@@ -65,6 +69,10 @@ const EN: Strings = Strings {
     staged_files: "Staged Files",
     commit_message: "Commit Message",
     commit: "Commit",
+    ai_commit: "AI Commit",
+    ai_generating: "Generating…",
+    ai_no_staged: "Stage files before generating a commit message.",
+    ai_failed: "AI commit message failed:",
     discard_all: "Discard All",
     stage_all: "Stage All",
     unstage_all: "Unstage All",
@@ -118,6 +126,10 @@ const ZH: Strings = Strings {
     staged_files: "暂存区",
     commit_message: "提交信息",
     commit: "提交",
+    ai_commit: "AI 生成",
+    ai_generating: "生成中…",
+    ai_no_staged: "请先暂存文件，再生成提交信息。",
+    ai_failed: "AI 生成提交信息失败：",
     discard_all: "全部丢弃",
     stage_all: "全部暂存",
     unstage_all: "全部取消暂存",
@@ -177,6 +189,7 @@ mod tests {
     #[test]
     fn chinese_tags_use_chinese_strings() {
         assert_eq!(strings("zh-CN").working_directory, "工作区");
+        assert_eq!(strings("zh-CN").ai_commit, "AI 生成");
         assert_eq!(strings("zh").stage_hunk, "暂存此块");
         assert_eq!(strings("en").stage_hunk, "Stage Hunk");
         assert_eq!(strings("fr").stage_hunk, "Stage Hunk");

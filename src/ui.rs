@@ -803,6 +803,8 @@ mod tests {
         assert!(document.contains("id=\"branch-menu\""));
         assert!(document.contains("data-act=\"pull\""));
         assert!(document.contains("data-act=\"push\""));
+        assert!(document.contains("data-act=\"ai-commit\""));
+        assert!(document.contains("AI Commit"));
         assert!(
             !document.contains("data-act=\"refresh\""),
             "the toolbar keeps the only refresh button"

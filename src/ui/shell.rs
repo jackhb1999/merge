@@ -35,6 +35,7 @@ pub fn shell(strings: &Strings, project: &str) -> String {
         .replace("{{pull}}", &esc(strings.pull))
         .replace("{{push}}", &esc(strings.push))
         .replace("{{commit_message}}", &esc(strings.commit_message))
+        .replace("{{ai_commit}}", &esc(strings.ai_commit))
         .replace("{{loading}}", &esc(strings.loading));
     let mut out = String::with_capacity(STYLES.len() + APP.len() + body.len() + 128);
     out.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><style>");
