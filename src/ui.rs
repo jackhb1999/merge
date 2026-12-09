@@ -805,6 +805,9 @@ mod tests {
         assert!(document.contains("data-act=\"push\""));
         assert!(document.contains("data-act=\"ai-commit\""));
         assert!(document.contains("AI Commit"));
+        let ai = document.find("data-act=\"ai-commit\"").unwrap();
+        let commit = document.find("id=\"commit-row\"").unwrap();
+        assert!(ai < commit, "the AI button sits left of the commit button");
         assert!(
             !document.contains("data-act=\"refresh\""),
             "the toolbar keeps the only refresh button"
