@@ -43,7 +43,9 @@ textarea:focus{outline:1px solid var(--openidea-focus-ring,#4a90e2)}
 .summary ul{margin:4px 0 0;padding-left:18px;color:var(--openidea-fg-muted,#666)}
 .grp{border-bottom:1px solid var(--openidea-border,#ccc)}
 .grp-head{display:flex;align-items:center;gap:7px;padding:7px 10px}
-.disclose{border:none;background:transparent;padding:0 3px;font-size:11px;cursor:pointer}
+/* The triangle is a click target, not just a glyph: keep it at least one
+   line high, including in rows and hunk bars where buttons are smaller. */
+.disclose.disclose{display:inline-flex;align-items:center;justify-content:center;flex:none;width:1.5em;height:1.5em;min-width:1.5em;min-height:1.5em;padding:0;border:none;background:transparent;font-size:inherit;line-height:1.5;cursor:pointer}
 .grp-title{font-weight:600;color:var(--openidea-fg-strong,#222)}
 .count{color:var(--openidea-fg-muted,#777);font-size:11px}
 .row{display:flex;align-items:center;gap:8px;padding:5px 10px 5px 22px;cursor:pointer}
