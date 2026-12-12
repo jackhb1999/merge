@@ -611,8 +611,20 @@
   window.addEventListener('resize',queueWindows);
   // The plugin answers with the whole state. The document is the same every
   // time, so the frame is never reloaded and the view never flashes.
-  function requestState(){ if(!acked){ send({t:'ready'}); } }
+  function requestState(force){
+    if(force){ acked=false; }
+    if(!acked){ send({t:'ready'}); }
+  }
+  function refreshOnShow(){
+    // Closing and reopening the tool window reuses this frame: the script
+    // does not restart, so it has to ask for a fresh state itself.
+    requestState(true);
+  }
   requestState();
-  setTimeout(requestState,250);
-  setTimeout(requestState,1000);
+  setTimeout(function(){ requestState(); },250);
+  setTimeout(function(){ requestState(); },1000);
+  document.addEventListener('visibilitychange',function(){
+    if(!document.hidden){ refreshOnShow(); }
+  });
+  window.addEventListener('focus',refreshOnShow);
 })();

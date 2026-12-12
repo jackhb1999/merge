@@ -1366,6 +1366,10 @@ impl Plugin for Merge {
             }
             "open" => {
                 host::reveal_view(VIEW)?;
+                // Revealing an already mounted frame does not reload it.
+                // Reread the repository and send a fresh state, just like the
+                // toolbar's Refresh button.
+                self.refresh_state(ctx)?;
                 Ok(None)
             }
             _ => Err(Error::NotFound(format!("command {id}"))),
@@ -2316,6 +2320,10 @@ mod tests {
         let mut plugin = Merge::default();
         plugin.run_command("open", &ctx, None).unwrap();
         assert_eq!(host.revealed_views(), vec![VIEW]);
+        assert!(
+            last_message(&host, "state")["tab"].is_string(),
+            "opening the view sends a fresh state to the page"
+        );
         plugin.run_command("refresh", &ctx, None).unwrap();
         assert!(
             last_message(&host, "state")["tab"].is_string(),
