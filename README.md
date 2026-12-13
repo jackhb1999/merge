@@ -48,6 +48,7 @@ https://google.github.io/styleguide/rustguide.html
 | 精简提交区 | 移除 `cursor` 状态字段、页面节点和 `line` / `column` 文案，提交按钮旁不再显示「行 1, 列 1」 |
 | 同一文件夹下多个 git 工程 | `Project::vcs_roots()` 发现映射到项目中的多个 worktree，只取当前文件夹下的仓库；页首 `◈` 以仓库文件夹相对路径区分并完整展示（如 `team/alpha`，仓库本身为 `.`），绝对路径放在 tooltip；状态按「项目 + 仓库」隔离，所有 git 命令带 `-C <仓库>` 执行，`open-in-editor` 与 IDE 提交草稿按当前仓库换算路径；刷新时重新发现仓库 |
 | 分支下拉交互 | 点击分支/仓库项后 `hideMenu()` 立即收起下拉框，点击空白处或 Esc 同样收起；切换仓库时页面清掉旧仓库的文件行 |
+| AI Commit | 显式点击按钮后，用当前仓库暂存 diff、文件路径、提交框草稿和设置规则构造提示词，交给用户已登录的 Claude Code / Codex CLI；结果只写回侧边栏输入框，详见下方「能力与风险」 |
 
 ## 代码结构
 
@@ -73,8 +74,17 @@ https://google.github.io/styleguide/rustguide.html
 | `events` | 低 | `vcs-changed` 时刷新侧边栏 |
 | `process:git` | **高** | 运行 `git status` / `diff` / `apply` / `add` / `restore` / `commit` / `switch` / `pull` / `push`。授权时 IDE 在 `PATH` 中解析 `git` 并固定可执行文件 |
 | `clipboard` | 中（可选） | 右键菜单 Copy；拒绝后其它功能正常 |
+| `process:claude` | **高**（可选） | AI Commit 选中 Claude Code 时，运行本机 `claude` CLI 生成提交信息；拒绝后仅 AI Commit 不可用 |
+| `process:codex` | **高**（可选） | AI Commit 选中 Codex 时，运行本机 `codex` CLI 生成提交信息；拒绝后仅 AI Commit 不可用 |
 
 `process:git` 会真实修改索引、工作树和分支，Discard Hunk / Discard All 不可由插件撤销，使用前请确认 diff。
+
+### AI Commit 的数据流 / Data flow
+
+- **触发**：只有显式点击提交区的 **AI Commit** 按钮才会运行；打开侧边栏、刷新或普通 git 动作都不会启动 AI。
+- **发送的内容**：当前仓库的暂存补丁（`git diff --cached`，按设置的 `maxDiffKb` 截断，默认 64 KiB）、暂存文件路径及 `A` / `D` / `R` / `C` / `T` / `M` 状态、提交框里已写的文字，以及设置中的语言 / 风格 / 正文规则。未暂存改动和 IDE 的 pending commit 草稿不会发送。
+- **使用的程序与后端**：按设置 `backend` 调用本机 `claude`（默认）或 `codex`。Claude 使用 `-p` 打印模式，禁用工具、MCP、slash 命令和会话持久化；Codex 使用 `exec` 只读沙箱与临时会话，忽略用户配置和规则，并关闭 shell、图片、多代理与应用。模型名可选；登录状态、账号和最终模型服务由用户在该 CLI 中配置，插件不保存 API Key，CLI 可能把提示词转发给它所配置的模型服务。
+- **权限被拒绝时**：AI Commit 会显示 `... is not allowed. Grant process:claude / process:codex to Merge in Settings › Plugins.` 错误；提交、diff、暂存、分支、拉取／推送等其它功能不受影响。生成结果只清理后写回 Merge 侧边栏的提交输入框，不修改 IDE 的 pending commit 草稿，也不需要 `vcs.write`。
 
 ## 构建与验证
 
